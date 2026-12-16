@@ -74,9 +74,10 @@ blindly retry a timed-out mutation (writes use a separate contract).
 
 ## Schema discovery
 
-`list_databases` and `list_schemas` accept `{}` and return arrays of visible
-names. `list_tables` accepts `{"schema":"public"}`; the `schema` property is
-optional and nullable, defaulting to `public`. It returns table entries with
+`list_databases` and `list_schemas` accept `{}` and return structured objects:
+`{"databases":[...]}` and `{"schemas":[...]}`. `list_tables` accepts
+`{"schema":"public"}`; the `schema` property is optional and nullable,
+defaulting to `public`. It returns `{"tables":[...]}`, whose entries have
 `schema`, `name`, and `kind`. `describe_table` requires both strings:
 
 ```json

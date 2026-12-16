@@ -60,6 +60,9 @@ struct MockDatabase {
     query: Mutex<Option<QueryResult>>,
     query_error: Mutex<Option<String>>,
     last_query: Mutex<Option<QueryRequest>>,
+    databases: Mutex<Vec<String>>,
+    schemas: Mutex<Vec<String>>,
+    tables: Mutex<Vec<TableInfo>>,
 }
 
 #[async_trait::async_trait]
@@ -97,15 +100,15 @@ impl PlomidDatabase for MockDatabase {
     }
 
     async fn list_databases(&self) -> anyhow::Result<Vec<String>> {
-        Ok(Vec::new())
+        Ok(self.databases.lock().expect("lock").clone())
     }
 
     async fn list_schemas(&self) -> anyhow::Result<Vec<String>> {
-        Ok(Vec::new())
+        Ok(self.schemas.lock().expect("lock").clone())
     }
 
     async fn list_tables(&self, _schema: Option<String>) -> anyhow::Result<Vec<TableInfo>> {
-        Ok(Vec::new())
+        Ok(self.tables.lock().expect("lock").clone())
     }
 
     async fn describe_table(
@@ -115,6 +118,53 @@ impl PlomidDatabase for MockDatabase {
     ) -> anyhow::Result<TableDescription> {
         anyhow::bail!("not implemented in mock")
     }
+}
+
+#[tokio::test]
+async fn schema_list_tools_return_structured_objects() {
+    let database = Arc::new(MockDatabase::default());
+    *database.databases.lock().expect("lock") = vec!["plomid".into()];
+    *database.schemas.lock().expect("lock") = vec!["public".into(), "information_schema".into()];
+    *database.tables.lock().expect("lock") = vec![TableInfo {
+        schema: "public".into(),
+        name: "items".into(),
+        kind: "table".into(),
+    }];
+    let server = McpServer::with_database(config(), database).expect("server");
+
+    let databases = server
+        .list_databases()
+        .await
+        .expect("list databases")
+        .structured_content
+        .expect("structured databases");
+    assert_eq!(databases, serde_json::json!({"databases": ["plomid"]}));
+
+    let schemas = server
+        .list_schemas()
+        .await
+        .expect("list schemas")
+        .structured_content
+        .expect("structured schemas");
+    assert_eq!(
+        schemas,
+        serde_json::json!({"schemas": ["public", "information_schema"]})
+    );
+
+    let tables = server
+        .list_tables(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::contracts::SchemaRequest {
+                schema: Some("public".into()),
+            },
+        ))
+        .await
+        .expect("list tables")
+        .structured_content
+        .expect("structured tables");
+    assert_eq!(
+        tables,
+        serde_json::json!({"tables": [{"schema": "public", "name": "items", "kind": "table"}]})
+    );
 }
 
 #[test]

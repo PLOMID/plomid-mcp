@@ -102,7 +102,7 @@ token per call, a unique idempotency key, and database write grants.
 `schema` allowlists are optional. When an identity has a non-empty `schemas`
 list:
 
-- `plomid.schema.list_schemas` returns only allowed schemas.
+- `plomid.schema.list_schemas` returns only allowed schemas inside `{"schemas": [...]}`.
 - `plomid.schema.list_tables` and `plomid.schema.describe_table` reject
   schemas outside the allowlist before calling the database.
 - `plomid.sql.query`, `plomid.sql.explain`, and `plomid.sql.execute` reject

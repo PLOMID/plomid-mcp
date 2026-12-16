@@ -65,9 +65,9 @@ fields are denied with `#[schemars(deny_unknown_fields)]`.
 | `capabilities` | `mcp:read` | Returns `Config::capabilities()` static catalog and limits. |
 | `sql_query` | `sql:read` | `validate_read_only`, identity schema scope, clamps `row_limit` to `config.max_rows`, then `execute_query`. |
 | `sql_explain` | `sql:read` | `validate_explain` (requires `EXPLAIN`), identity schema scope, clamps row limit, then `execute_query`. |
-| `list_databases` | `schema:read` | Delegates to backend. |
-| `list_schemas` | `schema:read` | Delegates then filters through identity schema allowlist. |
-| `list_tables` | `schema:read` | Defaults schema to `public`, validates identifier, enforces schema access, delegates. |
+| `list_databases` | `schema:read` | Delegates to backend and wraps the result as `{"databases": [...]}`. |
+| `list_schemas` | `schema:read` | Delegates then filters through identity schema allowlist and wraps as `{"schemas": [...]}`. |
+| `list_tables` | `schema:read` | Defaults schema to `public`, validates identifier, enforces schema access, delegates, and wraps as `{"tables": [...]}`. |
 | `describe_table` | `schema:read` | Validates schema/table identifiers, enforces schema access, delegates. |
 | `sql_execute` | `sql:write` | Gated controlled-write flow (below). |
 

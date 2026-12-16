@@ -54,3 +54,18 @@ pub struct ExecuteResponse {
     pub data: crate::database::ExecuteResult,
     pub committed: bool,
 }
+
+#[derive(Debug, serde::Serialize)]
+pub struct ListDatabasesResponse {
+    pub databases: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ListSchemasResponse {
+    pub schemas: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ListTablesResponse {
+    pub tables: Vec<crate::database::TableInfo>,
+}

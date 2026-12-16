@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "plomid": {
+      "command": "/Users/sainathsapa/dsk/PloMID/plomid-mcp/target/release/plomid-mcp",
+      "args": ["stdio"],
+      "env": {
+        "PLOMID_DATABASE_URL": "postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE"
+      }
+    }
+  }
+}

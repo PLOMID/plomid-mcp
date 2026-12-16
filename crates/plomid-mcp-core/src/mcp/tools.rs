@@ -30,7 +30,10 @@ use crate::{
 };
 use plomid_security::{AuthPolicy, current_identity};
 
-use super::contracts::{DescribeTableRequest, ExecuteResponse, SchemaRequest};
+use super::contracts::{
+    DescribeTableRequest, ExecuteResponse, ListDatabasesResponse, ListSchemasResponse,
+    ListTablesResponse, SchemaRequest,
+};
 use super::{McpServer, StatusResponse};
 
 fn structured<T: serde::Serialize>(value: T) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -214,7 +217,8 @@ impl McpServer {
         let started = Instant::now();
         let result = async {
             AuthPolicy::authorize("schema:read").map_err(invalid)?;
-            structured(self.database.list_databases().await.map_err(backend)?)
+            let databases = self.database.list_databases().await.map_err(backend)?;
+            structured(ListDatabasesResponse { databases })
         }
         .await;
         self.record_tool_result("plomid.schema.list_databases", started, &result);
@@ -230,7 +234,9 @@ impl McpServer {
         let result = async {
             AuthPolicy::authorize("schema:read").map_err(invalid)?;
             let schemas = self.database.list_schemas().await.map_err(backend)?;
-            structured(filter_schemas(schemas))
+            structured(ListSchemasResponse {
+                schemas: filter_schemas(schemas),
+            })
         }
         .await;
         self.record_tool_result("plomid.schema.list_schemas", started, &result);
@@ -251,12 +257,12 @@ impl McpServer {
             let schema = request.schema.as_deref().unwrap_or("public");
             validate_identifier(schema, "schema")?;
             enforce_schema_access(schema)?;
-            structured(
-                self.database
-                    .list_tables(request.schema)
-                    .await
-                    .map_err(backend)?,
-            )
+            let tables = self
+                .database
+                .list_tables(request.schema)
+                .await
+                .map_err(backend)?;
+            structured(ListTablesResponse { tables })
         }
         .await;
         self.record_tool_result("plomid.schema.list_tables", started, &result);
