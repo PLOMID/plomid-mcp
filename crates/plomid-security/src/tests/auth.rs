@@ -6,6 +6,7 @@
 
 use super::{
     AuthError, AuthFileConfig, AuthMtlsClientConfig, AuthPolicy, AuthTokenConfig, OidcFileConfig,
+    RequestIdentity,
 };
 use axum::http::{HeaderMap, HeaderValue};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -314,4 +315,28 @@ async fn scope_authorization_enforces_request_scopes_and_wildcard() {
         })
         .await;
     assert!(denied);
+}
+
+#[test]
+fn explicit_identity_authorization_fails_closed_when_required() {
+    let limited = Some(RequestIdentity {
+        subject: "limited".into(),
+        tenant: None,
+        scopes: vec!["mcp:read".into()],
+        schemas: Vec::new(),
+    });
+    assert!(AuthPolicy::authorize_identity(&limited, "mcp:read", true).is_ok());
+    assert!(AuthPolicy::authorize_identity(&limited, "sql:read", true).is_err());
+    assert!(AuthPolicy::authorize_identity(&limited, "sql:write", true).is_err());
+    // Missing identity: denied when required (HTTP), allowed only when the
+    // transport explicitly has no identity layer (STDIO).
+    assert!(AuthPolicy::authorize_identity(&None, "sql:read", true).is_err());
+    assert!(AuthPolicy::authorize_identity(&None, "sql:read", false).is_ok());
+    let wildcard = RequestIdentity {
+        subject: "admin".into(),
+        tenant: None,
+        scopes: vec!["*".into()],
+        schemas: Vec::new(),
+    };
+    assert!(AuthPolicy::authorize_identity(&Some(wildcard), "sql:write", true).is_ok());
 }

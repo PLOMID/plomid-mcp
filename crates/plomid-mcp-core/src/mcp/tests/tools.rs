@@ -223,25 +223,16 @@ fn schema_filtering_and_access_enforcement_honor_identity_allowlist() {
         policy.authenticate(&headers).expect("identity")
     };
 
-    let filtered = block_on(policy.scope(identity.clone(), async {
-        filter_schemas(vec!["public".into(), "tenant_a".into(), "tenant_b".into()])
-    }));
+    let filtered = filter_schemas(
+        vec!["public".into(), "tenant_a".into(), "tenant_b".into()],
+        &Some(identity.clone()),
+    );
     assert_eq!(filtered, vec!["tenant_a"]);
 
-    let allowed = block_on(policy.scope(identity.clone(), async {
-        enforce_schema_access("tenant_a").is_ok()
-    }));
+    let allowed = enforce_schema_access("tenant_a", &Some(identity.clone())).is_ok();
     assert!(allowed);
-    let denied =
-        block_on(policy.scope(identity, async { enforce_schema_access("public").is_err() }));
+    let denied = enforce_schema_access("public", &Some(identity)).is_err();
     assert!(denied);
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("runtime")
-        .block_on(future)
 }
 
 #[tokio::test]

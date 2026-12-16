@@ -31,7 +31,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use plomid_security::{AuthError, AuthPolicy};
+use plomid_security::{AuthError, AuthPolicy, RequestIdentity};
 use rmcp::transport::{
     StreamableHttpServerConfig, StreamableHttpService,
     streamable_http_server::session::{EventStore, local::LocalSessionManager},
@@ -115,14 +115,26 @@ pub async fn serve(server: McpServer, config: &Config) -> Result<()> {
     let sessions = Arc::new(sessions);
     let server_audit = server.audit.clone();
     let server_metrics = server.metrics.clone();
-    let service =
-        StreamableHttpService::new(move || Ok(server.clone()), sessions.clone(), http_config);
+    // Capture the authenticated identity of the request that creates each
+    // service instance. rmcp runs session workers and stateless handlers on
+    // spawned tasks, which do not inherit tokio task-locals, so tool
+    // authorization/audit must read the identity from the server instance.
+    let service = StreamableHttpService::new(
+        move || {
+            Ok(server
+                .clone()
+                .with_http_identity(plomid_security::current_identity()))
+        },
+        sessions.clone(),
+        http_config,
+    );
     let http_state = Arc::new(HttpState {
         auth: config.auth.clone(),
         database: database.clone(),
         concurrency: Semaphore::new(config.http_concurrency),
         rate: Mutex::new(HashMap::new()),
         rate_limit_per_minute: config.rate_limit_per_minute,
+        max_request_body_bytes: config.max_request_body_bytes,
         max_sessions: config.max_sessions,
         sessions: sessions.clone(),
         audit: server_audit,
@@ -194,6 +206,7 @@ struct HttpState {
     concurrency: Semaphore,
     rate: Mutex<HashMap<String, RateWindow>>,
     rate_limit_per_minute: u32,
+    max_request_body_bytes: usize,
     max_sessions: usize,
     sessions: Arc<LocalSessionManager>,
     audit: Arc<AuditLog>,
@@ -365,6 +378,10 @@ async fn authenticate(
                 method = %request.method(),
                 "authenticated MCP request"
             );
+            let request = match gate_tool_scopes(&state, request, &identity).await {
+                Ok(request) => request,
+                Err(response) => return *response,
+            };
             if !state.allow_rate(&identity.subject).await {
                 state
                     .metrics
@@ -444,6 +461,102 @@ async fn authenticate(
 
 fn is_mcp_path(path: &str) -> bool {
     path == "/mcp" || path.starts_with("/mcp/")
+}
+
+/// Scope required to invoke a tool, mirroring the per-tool authorization
+/// checks in the MCP tool handlers.
+fn required_scope_for_tool(name: &str) -> Option<&'static str> {
+    match name {
+        "plomid.status" | "plomid.capabilities" => Some("mcp:read"),
+        "plomid.sql.query" | "plomid.sql.explain" => Some("sql:read"),
+        "plomid.sql.execute" => Some("sql:write"),
+        "plomid.schema.list_databases"
+        | "plomid.schema.list_schemas"
+        | "plomid.schema.list_tables"
+        | "plomid.schema.describe_table" => Some("schema:read"),
+        _ => None,
+    }
+}
+
+/// First `tools/call` in a JSON-RPC body (single or batched) whose required
+/// scope the identity lacks. Malformed bodies are left for the MCP layer.
+fn denied_tool_call(body: &[u8], identity: &RequestIdentity) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages: Vec<&serde_json::Value> = match &value {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        single => vec![single],
+    };
+    for message in messages {
+        if message.get("method").and_then(serde_json::Value::as_str) != Some("tools/call") {
+            continue;
+        }
+        let Some(name) = message
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let Some(scope) = required_scope_for_tool(name) else {
+            continue;
+        };
+        if !identity
+            .scopes
+            .iter()
+            .any(|candidate| candidate == scope || candidate == "*")
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+/// Enforce per-tool scopes for `tools/call` posts before dispatch.
+///
+/// Tool handlers also authorize against the identity captured at service
+/// creation; this gate makes the check per-request, so a session established
+/// by one identity cannot be reused by another identity to escalate scopes,
+/// and enforcement does not depend on task-local propagation into rmcp's
+/// spawned session tasks.
+async fn gate_tool_scopes(
+    state: &HttpState,
+    mut request: Request<Body>,
+    identity: &RequestIdentity,
+) -> Result<Request<Body>, Box<Response>> {
+    if request.method() != Method::POST {
+        return Ok(request);
+    }
+    let body = std::mem::take(request.body_mut());
+    let bytes = match axum::body::to_bytes(body, state.max_request_body_bytes).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(Box::new(
+                (StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n").into_response(),
+            ));
+        }
+    };
+    let denied = denied_tool_call(&bytes, identity);
+    *request.body_mut() = Body::from(bytes);
+    if let Some(tool) = denied {
+        state
+            .metrics
+            .auth_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+        state.audit.record(&AuditEvent {
+            event: "authorization_failed",
+            outcome: AuditOutcome::Denied,
+            subject: Some(&identity.subject),
+            tenant: identity.tenant.as_deref(),
+            tool: Some(&tool),
+            reason: Some("missing_scope"),
+            duration_ms: None,
+            affected_rows: None,
+        });
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "access denied\n").into_response(),
+        ));
+    }
+    Ok(request)
 }
 
 impl HttpState {

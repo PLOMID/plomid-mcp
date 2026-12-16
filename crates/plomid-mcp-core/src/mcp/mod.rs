@@ -22,6 +22,7 @@ use std::{
 };
 
 use anyhow::Result;
+use plomid_security::RequestIdentity;
 use rmcp::{
     ServerHandler,
     handler::server::router::tool::ToolRouter,
@@ -47,6 +48,15 @@ pub struct McpServer {
     pub(crate) database: Arc<dyn PlomidDatabase>,
     pub(crate) audit: Arc<AuditLog>,
     pub(crate) metrics: MetricsRegistry,
+    /// Identity captured by the HTTP transport when this server instance was
+    /// created for a request/session. Tool execution may run on spawned
+    /// tasks that do not inherit tokio task-locals, so handlers must prefer
+    /// this captured identity over the task-local fallback.
+    request_identity: Option<RequestIdentity>,
+    /// Fail closed on a missing identity. Set for HTTP-served instances,
+    /// where authentication always yields an identity before dispatch;
+    /// never set for STDIO, which has no bearer identity layer.
+    identity_required: bool,
     write_idempotency: Arc<WriteIdempotencyStore>,
     tool_router: ToolRouter<Self>,
     prompt_router: rmcp::handler::server::router::prompt::PromptRouter<Self>,
@@ -79,6 +89,8 @@ impl McpServer {
             database,
             audit,
             metrics: MetricsRegistry::default(),
+            request_identity: None,
+            identity_required: false,
             write_idempotency,
             tool_router,
             prompt_router: Self::prompt_router(),
@@ -87,6 +99,31 @@ impl McpServer {
 
     pub async fn database_health(&self) -> Result<DatabaseHealth> {
         self.database.health().await
+    }
+
+    /// Bind the identity authenticated for this HTTP request/session, and
+    /// require an identity for every tool call on this instance.
+    pub fn with_http_identity(mut self, identity: Option<RequestIdentity>) -> Self {
+        self.request_identity = identity;
+        self.identity_required = true;
+        self
+    }
+
+    /// Identity effective for tool execution: the HTTP-captured identity
+    /// when present, otherwise the task-local identity (STDIO tests and
+    /// in-process callers that scope a request identity explicitly).
+    pub(crate) fn effective_identity(&self) -> Option<RequestIdentity> {
+        self.request_identity
+            .clone()
+            .or_else(plomid_security::current_identity)
+    }
+
+    pub(crate) fn authorize_tool(&self, scope: &str) -> Result<()> {
+        plomid_security::AuthPolicy::authorize_identity(
+            &self.effective_identity(),
+            scope,
+            self.identity_required,
+        )
     }
 
     pub(crate) fn claim_write(&self, key: &str, ttl: Duration) -> Result<bool> {
@@ -105,7 +142,7 @@ impl McpServer {
             .unwrap_or(false);
         let elapsed = started.elapsed();
         self.metrics.record_tool(tool, success, elapsed);
-        let identity = plomid_security::current_identity();
+        let identity = self.effective_identity();
         let (outcome, reason) = match result {
             Ok(_) => (AuditOutcome::Success, None),
             Err(error) => (

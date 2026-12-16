@@ -656,6 +656,35 @@ impl AuthPolicy {
         Ok(())
     }
 
+    /// Authorize an explicitly supplied identity against a required scope.
+    ///
+    /// Unlike [`Self::authorize`], which reads a task-local, this helper is
+    /// used with identities captured at transport/session creation, so it
+    /// stays effective when tool execution runs on a spawned task that does
+    /// not inherit task-local values. When `required` is set (HTTP
+    /// transports), a missing identity fails closed instead of open.
+    pub fn authorize_identity(
+        identity: &Option<RequestIdentity>,
+        scope: &str,
+        required: bool,
+    ) -> anyhow::Result<()> {
+        match identity {
+            Some(identity) => {
+                if identity
+                    .scopes
+                    .iter()
+                    .any(|candidate| candidate == scope || candidate == "*")
+                {
+                    Ok(())
+                } else {
+                    anyhow::bail!(AuthError::AccessDenied);
+                }
+            }
+            None if required => anyhow::bail!(AuthError::Required),
+            None => Ok(()),
+        }
+    }
+
     pub async fn scope<F, T>(&self, identity: RequestIdentity, operation: F) -> T
     where
         F: std::future::Future<Output = T> + Send,

@@ -28,7 +28,7 @@ use crate::{
         validate_schema_scope, validate_write,
     },
 };
-use plomid_security::{AuthPolicy, current_identity};
+use plomid_security::{AuthPolicy, RequestIdentity};
 
 use super::contracts::{
     DescribeTableRequest, ExecuteResponse, ListDatabasesResponse, ListSchemasResponse,
@@ -99,7 +99,7 @@ impl McpServer {
     async fn status(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("mcp:read").map_err(invalid)?;
+            self.authorize_tool("mcp:read").map_err(invalid)?;
             let mode = match self.config.mode {
                 OperatingMode::ReadOnly => "read-only",
                 OperatingMode::ControlledWrite => "controlled-write",
@@ -139,7 +139,7 @@ impl McpServer {
     async fn capabilities(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("mcp:read").map_err(invalid)?;
+            self.authorize_tool("mcp:read").map_err(invalid)?;
             structured(self.config.capabilities())
         }
         .await;
@@ -157,9 +157,10 @@ impl McpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("sql:read").map_err(invalid)?;
+            self.authorize_tool("sql:read").map_err(invalid)?;
             let validated = validate_read_only(request).map_err(invalid)?;
-            let allowed_schemas = current_identity()
+            let allowed_schemas = self
+                .effective_identity()
                 .map(|identity| identity.schemas)
                 .unwrap_or_default();
             validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
@@ -188,9 +189,10 @@ impl McpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("sql:read").map_err(invalid)?;
+            self.authorize_tool("sql:read").map_err(invalid)?;
             let validated = validate_explain(request).map_err(invalid)?;
-            let allowed_schemas = current_identity()
+            let allowed_schemas = self
+                .effective_identity()
                 .map(|identity| identity.schemas)
                 .unwrap_or_default();
             validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
@@ -216,7 +218,7 @@ impl McpServer {
     async fn list_databases(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            self.authorize_tool("schema:read").map_err(invalid)?;
             let databases = self.database.list_databases().await.map_err(backend)?;
             structured(ListDatabasesResponse { databases })
         }
@@ -232,10 +234,10 @@ impl McpServer {
     async fn list_schemas(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            self.authorize_tool("schema:read").map_err(invalid)?;
             let schemas = self.database.list_schemas().await.map_err(backend)?;
             structured(ListSchemasResponse {
-                schemas: filter_schemas(schemas),
+                schemas: filter_schemas(schemas, &self.effective_identity()),
             })
         }
         .await;
@@ -253,10 +255,10 @@ impl McpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            self.authorize_tool("schema:read").map_err(invalid)?;
             let schema = request.schema.as_deref().unwrap_or("public");
             validate_identifier(schema, "schema")?;
-            enforce_schema_access(schema)?;
+            enforce_schema_access(schema, &self.effective_identity())?;
             let tables = self
                 .database
                 .list_tables(request.schema)
@@ -279,10 +281,10 @@ impl McpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            self.authorize_tool("schema:read").map_err(invalid)?;
             validate_identifier(&request.schema, "schema")?;
             validate_identifier(&request.table, "table")?;
-            enforce_schema_access(&request.schema)?;
+            enforce_schema_access(&request.schema, &self.effective_identity())?;
             structured(
                 self.database
                     .describe_table(request.schema, request.table)
@@ -305,7 +307,7 @@ impl McpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let started = Instant::now();
         let result = async {
-            AuthPolicy::authorize("sql:write").map_err(invalid)?;
+            self.authorize_tool("sql:write").map_err(invalid)?;
             if self.config.mode != OperatingMode::ControlledWrite || !self.config.write_enabled {
                 return Err(invalid(
                     "controlled writes are disabled by server configuration",
@@ -320,7 +322,7 @@ impl McpServer {
                 return Err(invalid("write approval token is invalid"));
             }
             let validated = validate_write(request).map_err(invalid)?;
-            let allowed_schemas = current_identity()
+            let allowed_schemas = self.effective_identity()
                 .map(|identity| identity.schemas)
                 .unwrap_or_default();
             validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
@@ -340,7 +342,7 @@ impl McpServer {
                     )
                 })?;
             if !claimed {
-                let identity = current_identity();
+                let identity = self.effective_identity();
                 self.audit.record(&crate::audit::AuditEvent {
                     event: "write_denied",
                     outcome: crate::audit::AuditOutcome::Denied,
@@ -369,7 +371,7 @@ impl McpServer {
             {
                 Ok(result) => result,
                 Err(error) => {
-                    let identity = current_identity();
+                    let identity = self.effective_identity();
                     let reason = if error.to_string().to_ascii_lowercase().contains("uncertain")
                     {
                         "write_outcome_uncertain"
@@ -391,7 +393,7 @@ impl McpServer {
                     return Err(backend(error));
                 }
             };
-            let identity = current_identity();
+            let identity = self.effective_identity();
             self.audit.record(&crate::audit::AuditEvent {
                 event: "write_committed",
                 outcome: crate::audit::AuditOutcome::Success,
@@ -416,8 +418,8 @@ impl McpServer {
     }
 }
 
-fn filter_schemas(schemas: Vec<String>) -> Vec<String> {
-    let Some(identity) = current_identity() else {
+fn filter_schemas(schemas: Vec<String>, identity: &Option<RequestIdentity>) -> Vec<String> {
+    let Some(identity) = identity else {
         return schemas;
     };
     if identity.schemas.is_empty() {
@@ -429,8 +431,11 @@ fn filter_schemas(schemas: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn enforce_schema_access(schema: &str) -> Result<(), rmcp::ErrorData> {
-    let Some(identity) = current_identity() else {
+fn enforce_schema_access(
+    schema: &str,
+    identity: &Option<RequestIdentity>,
+) -> Result<(), rmcp::ErrorData> {
+    let Some(identity) = identity else {
         return Ok(());
     };
     if identity.schemas.is_empty() || identity.schemas.iter().any(|allowed| allowed == schema) {

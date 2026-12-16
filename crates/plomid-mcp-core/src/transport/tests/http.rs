@@ -11,8 +11,8 @@ use std::{
 };
 
 use super::{
-    ActiveRequestGuard, HttpMetrics, is_mcp_path, serve, session_capacity_exhausted,
-    starts_new_session, with_retry_after,
+    ActiveRequestGuard, HttpMetrics, denied_tool_call, is_mcp_path, required_scope_for_tool, serve,
+    session_capacity_exhausted, starts_new_session, with_retry_after,
 };
 use crate::{
     config::{Config, OperatingMode, SecretUrl},
@@ -20,7 +20,7 @@ use crate::{
     mcp::McpServer,
 };
 use axum::http::{Method, StatusCode};
-use plomid_security::{AuthFileConfig, AuthPolicy, AuthTokenConfig};
+use plomid_security::{AuthFileConfig, AuthPolicy, AuthTokenConfig, RequestIdentity};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -395,6 +395,67 @@ async fn mtls_requires_a_trusted_client_certificate_and_maps_its_fingerprint() {
     task.abort();
 }
 
+#[test]
+fn tool_scope_gate_maps_tools_and_denies_missing_scopes() {
+    let limited = RequestIdentity {
+        subject: "limited".into(),
+        tenant: None,
+        scopes: vec!["mcp:read".into()],
+        schemas: Vec::new(),
+    };
+    let query = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plomid.sql.query","arguments":{}}}"#;
+    assert_eq!(
+        denied_tool_call(query.as_bytes(), &limited).as_deref(),
+        Some("plomid.sql.query")
+    );
+    let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plomid.sql.execute","arguments":{}}}]"#;
+    assert_eq!(
+        denied_tool_call(batch.as_bytes(), &limited).as_deref(),
+        Some("plomid.sql.execute")
+    );
+    let allowed = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plomid.status","arguments":{}}}"#;
+    assert_eq!(denied_tool_call(allowed.as_bytes(), &limited), None);
+    assert_eq!(denied_tool_call(b"not-json", &limited), None);
+    assert_eq!(required_scope_for_tool("unknown.tool"), None);
+}
+
+async fn mcp_post(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    value: serde_json::Value,
+) -> (u16, String) {
+    let response = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .bearer_auth(token)
+        .json(&value)
+        .send()
+        .await
+        .expect("mcp request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    (status, body)
+}
+
+async fn mcp_rpc(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> (u16, String) {
+    mcp_post(
+        client,
+        url,
+        token,
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn http_transport_rejects_non_loopback_without_tls() {
     let mut config = http_config(8080);
@@ -405,4 +466,187 @@ async fn http_transport_rejects_non_loopback_without_tls() {
         .await
         .expect_err("remote bind without TLS");
     assert!(error.to_string().contains("TLS"));
+}
+
+/// Regression test: per-tool scopes and audit subjects must survive rmcp's
+/// spawned session/stateless tasks. Previously the authenticated identity
+/// lived only in a tokio task-local set by HTTP middleware, which spawned
+/// tool execution did not inherit, so any valid token could invoke any tool
+/// (including controlled writes) and audit events recorded `subject=None`.
+#[tokio::test]
+async fn http_tool_scopes_are_enforced_over_real_transport() {
+    use sha2::{Digest, Sha256};
+
+    fn digest(token: &str) -> String {
+        Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+    fn token_cfg(subject: &str, token: &str, scopes: &[&str]) -> AuthTokenConfig {
+        AuthTokenConfig {
+            token_sha256: digest(token),
+            subject: subject.into(),
+            tenant: Some("test".into()),
+            scopes: scopes.iter().map(|scope| (*scope).into()).collect(),
+            schemas: vec!["public".into()],
+        }
+    }
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let audit_path = directory.path().join("audit.jsonl");
+    let port = pick_loopback_port();
+    let mut config = http_config(port);
+    config.mode = OperatingMode::ControlledWrite;
+    config.write_enabled = true;
+    config.write_approval_token_sha256 = Some("00".repeat(32));
+    config.audit_log_path = Some(audit_path.clone());
+    config.auth = AuthPolicy::from_file(
+        AuthFileConfig {
+            required: Some(true),
+            tokens: Some(vec![
+                token_cfg("test-limited", "limited-secret", &["mcp:read"]),
+                token_cfg(
+                    "test-reader",
+                    "reader-secret",
+                    &["mcp:read", "sql:read", "schema:read"],
+                ),
+                token_cfg(
+                    "test-writer",
+                    "writer-secret",
+                    &["mcp:read", "sql:read", "schema:read", "sql:write"],
+                ),
+            ]),
+            oidc: None,
+            mtls_clients: None,
+        },
+        false,
+    )
+    .expect("auth policy");
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let server = McpServer::with_database(config.clone(), Arc::new(UnconfiguredDatabase::new()))
+        .expect("server");
+    let task = tokio::spawn(async move { serve(server, &config).await });
+    wait_for_health(address).await;
+
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    for (id, token) in [(1, "writer-secret"), (2, "limited-secret")] {
+        let (status, _) = mcp_rpc(
+            &client,
+            &url,
+            token,
+            id,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "scope-test", "version": "1"}
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "initialize for {token}");
+        let _ = mcp_post(
+            &client,
+            &url,
+            token,
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        )
+        .await;
+    }
+
+    let (status, body) = mcp_rpc(
+        &client,
+        &url,
+        "writer-secret",
+        3,
+        "tools/call",
+        serde_json::json!({"name": "plomid.status", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.contains("database_status"), "writer status: {body}");
+
+    let (status, body) = mcp_rpc(
+        &client,
+        &url,
+        "limited-secret",
+        4,
+        "tools/call",
+        serde_json::json!({
+            "name": "plomid.sql.query",
+            "arguments": {"sql": "SELECT 1 AS one", "row_limit": 5}
+        }),
+    )
+    .await;
+    assert_eq!(status, 403, "limited sql.query must be denied: {body}");
+
+    let (status, _) = mcp_rpc(
+        &client,
+        &url,
+        "limited-secret",
+        5,
+        "tools/call",
+        serde_json::json!({"name": "plomid.schema.list_databases", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(status, 403, "limited list_databases must be denied");
+
+    let (status, _) = mcp_rpc(
+        &client,
+        &url,
+        "reader-secret",
+        6,
+        "tools/call",
+        serde_json::json!({
+            "name": "plomid.sql.execute",
+            "arguments": {
+                "sql": "INSERT INTO write_probe VALUES ($1)",
+                "parameters": ["x"],
+                "timeout_ms": 5000,
+                "approval_token": "whatever-approval-token-000000",
+                "idempotency_key": "http-scope-test-reader-001"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 403, "reader sql.execute must be denied");
+
+    // The writer passes the scope gate and reaches the handler, which then
+    // rejects the wrong approval token.
+    let (status, body) = mcp_rpc(
+        &client,
+        &url,
+        "writer-secret",
+        7,
+        "tools/call",
+        serde_json::json!({
+            "name": "plomid.sql.execute",
+            "arguments": {
+                "sql": "INSERT INTO write_probe VALUES ($1)",
+                "parameters": ["x"],
+                "timeout_ms": 5000,
+                "approval_token": "wrong-approval-token-0000000000",
+                "idempotency_key": "http-scope-test-writer-001"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("write approval token is invalid"),
+        "writer execute should reach approval check: {body}"
+    );
+
+    let audit = std::fs::read_to_string(&audit_path).expect("audit log");
+    assert!(
+        audit.contains("test-writer"),
+        "writer audit subject missing: {audit}"
+    );
+    assert!(
+        audit.contains("test-limited") && audit.contains("authorization_failed"),
+        "limited denial audit missing: {audit}"
+    );
+
+    task.abort();
 }
