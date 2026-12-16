@@ -63,6 +63,9 @@ async fn main() -> Result<()> {
                     "server_version": health.server_version,
                 })
             );
+            if !health.connected {
+                anyhow::bail!("PLOMID database is unavailable");
+            }
         }
     }
 

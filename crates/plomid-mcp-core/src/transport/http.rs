@@ -26,12 +26,12 @@ use axum::{
     Router,
     body::Body,
     extract::State,
-    http::{Request, StatusCode},
+    http::{HeaderName, HeaderValue, Request, StatusCode},
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::get,
 };
-use plomid_security::AuthPolicy;
+use plomid_security::{AuthError, AuthPolicy};
 use rmcp::transport::{
     StreamableHttpServerConfig, StreamableHttpService,
     streamable_http_server::session::local::LocalSessionManager,
@@ -180,7 +180,7 @@ async fn authenticate(
             drop(permit);
             response
         }
-        Err(error) if error.to_string() == "AUTH_REQUIRED" => {
+        Err(error) if matches!(error.downcast_ref::<AuthError>(), Some(AuthError::Required)) => {
             state
                 .metrics
                 .auth_failures_total
@@ -264,7 +264,7 @@ async fn observe(
         method = %request.method(),
         path = %request.uri().path()
     );
-    let response = next.run(request).instrument(span).await;
+    let mut response = next.run(request).instrument(span).await;
     if response.status().is_client_error() {
         state
             .metrics
@@ -276,6 +276,19 @@ async fn observe(
             .responses_5xx_total
             .fetch_add(1, Ordering::Relaxed);
     }
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 
@@ -299,38 +312,27 @@ async fn metrics(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     )
 }
 
-async fn shutdown(cancellation: CancellationToken) {
-    if tokio::signal::ctrl_c().await.is_ok() {
-        tracing::info!("shutdown signal received");
-        cancellation.cancel();
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
     }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn shutdown(cancellation: CancellationToken) {
+    wait_for_shutdown_signal().await;
+    tracing::info!("shutdown signal received");
+    cancellation.cancel();
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ActiveRequestGuard, HttpMetrics, is_mcp_path};
-    use std::sync::{Arc, atomic::Ordering};
-    use std::time::Instant;
-
-    #[test]
-    fn active_request_metrics_are_released_when_guard_is_dropped() {
-        let metrics = Arc::new(HttpMetrics::default());
-        metrics.active_requests.fetch_add(1, Ordering::Relaxed);
-        let guard = ActiveRequestGuard {
-            metrics: metrics.clone(),
-            started: Instant::now(),
-        };
-        drop(guard);
-        assert_eq!(metrics.active_requests.load(Ordering::Relaxed), 0);
-        assert!(metrics.request_duration_ms_total.load(Ordering::Relaxed) < 1000);
-    }
-
-    #[test]
-    fn mcp_path_matching_does_not_treat_similar_paths_as_mcp() {
-        assert!(is_mcp_path("/mcp"));
-        assert!(is_mcp_path("/mcp/"));
-        assert!(is_mcp_path("/mcp/session"));
-        assert!(!is_mcp_path("/mcp-invalid"));
-        assert!(!is_mcp_path("/mcpx"));
-    }
-}
+#[path = "tests/http.rs"]
+mod tests;

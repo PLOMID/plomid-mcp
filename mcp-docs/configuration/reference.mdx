@@ -17,10 +17,10 @@ override defaults. Supported fields are `database_url`, `mode`, `log_level`,
 | `mode` | `read-only` | `read-only` or `controlled-write` |
 | `log_level` | `info` | tracing filter; terminal output is human-readable and colorized when supported, redirected output is JSON; set `NO_COLOR` to disable ANSI colors |
 | `bind` | `127.0.0.1:8080` | non-loopback requires TLS |
-| `allowed_hosts` | `localhost`, `127.0.0.1`, `::1` | nonempty host allowlist |
-| `allowed_origins` | loopback HTTP origins | remote/browser origins must be explicitly configured |
+| `allowed_hosts` | `localhost`, `127.0.0.1`, `::1` | nonempty host allowlist; no empty entries |
+| `allowed_origins` | loopback HTTP origins | no empty entries; remote/browser origins must be explicitly configured |
 | `max_request_body_bytes` | 4 MiB | 1 byte–64 MiB |
-| `max_rows` | 1,000 | 1–100,000 |
+| `max_rows` | 1,000 | 1–100,000; SQL calls clamp 1–10,000 first |
 | `max_result_bytes` | 8 MiB | 1 byte–256 MiB |
 | `pool_size` | 16 | 1–256 |
 | `max_concurrent_queries` | 16 | 1–256 |
@@ -28,8 +28,8 @@ override defaults. Supported fields are `database_url`, `mode`, `log_level`,
 | `rate_limit_per_minute` | 600 | 1–1,000,000 |
 | `write_enabled` | false | requires controlled-write and digest |
 | `write_approval_token_sha256` | unset | 64 hexadecimal SHA-256 digits when writes are enabled |
-| `write_approval_ttl_secs` | 300 | in-process idempotency expiry |
-| `tls_cert`, `tls_key` | unset | both must be set together; required for non-loopback |
+| `write_approval_ttl_secs` | 300 | 1–2,592,000 seconds; in-process idempotency expiry |
+| `tls_cert`, `tls_key` | unset | both or neither; must exist as regular readable files; required for non-loopback |
 
 CLI commands are `stdio`, `http`, `validate`, `capabilities`, and `doctor`.
 The server options and their environment variable names are:
@@ -58,6 +58,8 @@ The server options and their environment variable names are:
 
 The TOML `auth` object is documented below; it has no CLI or environment
 representation. Comma-separated CLI/environment allowlists become lists.
+Unknown TOML keys (top-level, `auth`, or token entries) are rejected at
+startup, and `validate` checks TLS file existence and regular-file type.
 
 `allowed_hosts` defaults to loopback hosts; `allowed_origins` defaults to
 loopback HTTP origins. Override them with explicit host/origin entries when
@@ -79,10 +81,12 @@ schemas = ["public"]
 ```
 
 Scopes are enforced per operation. Supported scopes include `mcp:read`,
-`sql:read`, `schema:read`, and `sql:write`. The token digest must be the
-SHA-256 digest of the bearer token; use a secret manager to create and provision
-the actual token. `tenant` is identity context, not a substitute for database
-privileges or independent tenant isolation.
+`sql:read`, `schema:read`, `sql:write`, and wildcard `*`. The token digest must
+be the SHA-256 digest of the bearer token; use a secret manager to create and
+provision the actual token. `subject` must be non-empty, digests must be
+unique, and scope/schema lists cannot contain empty entries. `tenant` is
+identity context, not a substitute for database privileges or independent
+tenant isolation. See [Authentication and authorization](/integration/authentication).
 
 SQL tool input additionally enforces 256 KiB SQL, at most 64 parameters of
 64 KiB each, 1–10,000 rows per call, and up to 120 seconds per operation.
@@ -92,3 +96,6 @@ size defaults to 4 MiB, and the database pool defaults to 16 connections.
 Database URLs must use `postgres://` or `postgresql://` and include a host.
 Bearer tokens are never stored directly: configure SHA-256 token digests with
 scopes and optional schema allowlists. Validate with `plomid-mcp validate`.
+`plomid-mcp doctor` performs a bounded live database health check and exits
+non-zero when the database is unavailable. For complete CLI/env/TOML mappings
+see the tables above; for usage workflows see [Using PLOMID-MCP](/getting-started/usage).

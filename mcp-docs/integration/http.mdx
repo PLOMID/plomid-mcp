@@ -3,6 +3,8 @@ title: "Streamable HTTP"
 description: "Run and secure the HTTP transport."
 ---
 
+# Streamable HTTP
+
 ```bash
 plomid-mcp --database-url "$PLOMID_DATABASE_URL" \
   --bind 127.0.0.1:8080 http
@@ -10,7 +12,27 @@ plomid-mcp --database-url "$PLOMID_DATABASE_URL" \
 
 Connect to `/mcp` using the standard Streamable HTTP MCP transport. `/healthz`
 is process liveness, `/readyz` performs a bounded current database check, and
-`/metrics` exposes aggregate low-cardinality counters. Non-loopback binds
-require a certificate/key pair and configured bearer identities. Host and
-Origin validation, body limits, rate limits, concurrency, and TLS are server
-policy. HTTP testing is independent from STDIO testing.
+`/metrics` exposes aggregate low-cardinality counters. These three endpoints
+are not behind bearer auth; restrict them at the network boundary if needed.
+
+## Server policy
+
+- Host and Origin validation against configured allowlists.
+- Bearer token digests with per-operation scopes and optional schema
+  allowlists for `/mcp` and `/mcp/*` paths (`/mcp-invalid` is not treated as an
+  MCP path).
+- Request body limit (default 4 MiB), per-subject rate limit (default 600/min),
+  and active request concurrency (default 64); overflow returns `429`.
+- Authentication failures return `401` for missing/malformed authorization and
+  `403` for invalid token; credentials are never echoed.
+- Defensive response headers (`nosniff`, frame denial, no-referrer).
+- Non-loopback binds require a certificate/key pair and configured bearer
+  identities by default. TLS is served directly by rustls; configure a trusted
+  reverse proxy for public TLS termination and bind the adapter to loopback or
+  a private interface.
+- `SIGINT` and `SIGTERM` trigger graceful shutdown.
+
+HTTP testing is independent from STDIO testing. See
+[Authentication and authorization](/integration/authentication),
+[Deployment guide](/operations/deployment), and
+[Error model and retries](/tools/errors).

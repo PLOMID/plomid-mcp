@@ -120,3 +120,7 @@ impl McpServer {
         )]
     }
 }
+
+#[cfg(test)]
+#[path = "tests/server.rs"]
+mod tests;

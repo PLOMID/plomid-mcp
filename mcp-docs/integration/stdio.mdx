@@ -3,15 +3,30 @@ title: "STDIO"
 description: "Launch PLOMID-MCP as a subprocess with clean protocol framing."
 ---
 
+# STDIO
+
 ```json
 {
   "command": "/absolute/path/to/plomid-mcp",
-  "args": ["--config", "/private/path/plomid-mcp.toml", "stdio"]
+  "args": ["--config", "/private/path/plomid-mcp.toml", "stdio"],
+  "env": {
+    "PLOMID_DATABASE_URL": "postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE"
+  }
 }
 ```
 
-Send MCP JSON-RPC through the process. STDOUT is protocol-only. Structured JSON
-diagnostics are written to STDERR. A real-process smoke test in
-`scripts/mcp_stdio_smoke.py` verifies initialization with protocol
-`2025-11-25`, tool discovery, invalid SQL rejection, stdout purity, and log
-redaction.
+Send newline-delimited MCP JSON-RPC through the process. STDOUT is
+protocol-only. Diagnostics are written to STDERR; when STDERR is redirected,
+logs are structured JSON. Each newline-delimited input message is bounded to
+4 MiB; an oversized or malformed frame terminates the session cleanly without
+emitting non-protocol STDOUT, and error output does not include secrets.
+
+There is no HTTP bearer identity layer in STDIO mode; local process access,
+server policy (read-only by default, controlled-write only when configured),
+approval tokens for writes, and database credentials define the boundary.
+
+A real-process smoke test in `scripts/mcp_stdio_smoke.py` verifies
+initialization with protocol `2025-11-25`/version negotiation, tool and prompt
+discovery, safe/invalid/unknown calls, the 4 MiB frame limit, stdout purity,
+and log redaction. See [Using PLOMID-MCP](/getting-started/usage) for client
+workflows and [Error model and retries](/tools/errors) for failure handling.

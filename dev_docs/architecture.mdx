@@ -1,0 +1,110 @@
+---
+title: "Architecture"
+description: "How MCP requests flow through tools, policy, adapter, and database, with transport and security boundaries."
+---
+
+# Architecture
+
+```text
+MCP client
+  ├─ STDIO (stdin/stdout, 4 MiB newline frame bound)
+  └─ Streamable HTTP (/mcp, /healthz, /readyz, /metrics)
+        │  observe -> authenticate -> rate -> concurrency -> identity scope
+        ▼
+rmcp server (McpServer)
+  ├─ tools/list, prompts/list, prompts/get
+  ├─ plomid.status / plomid.capabilities
+  ├─ plomid.schema.* (identifier validation, schema filtering/enforcement)
+  ├─ plomid.sql.query / plomid.sql.explain
+  └─ plomid.sql.execute (only if controlled-write + write_enabled)
+        │
+        ▼
+SQL/schema policy
+  ├─ lexer: comments, nested comments, quotes, E-strings, dollar quotes, split
+  ├─ one statement; read/explain/session-read classification; AST safety
+  ├─ schema allowlist for relations and qualified functions
+  └─ write approval token, idempotency key, DML-only validation
+        │
+        ▼
+Arc<dyn PlomidDatabase>
+  ├─ PlomidSqlDatabase (deadpool-postgres + rustls, RESET search_path recycle)
+  └─ UnconfiguredDatabase (safe status-only)
+```
+
+## Request paths
+
+- **Status/capabilities:** bounded database health + static capability catalog;
+  do not expose secrets.
+- **Metadata:** validates identifiers and schema access; queries
+  `information_schema`/`pg_indexes`/`pg_database`; database grants remain
+  authoritative.
+- **Read/EXPLAIN:** validated read-only SQL; runs in a `READ ONLY` transaction
+  by default with `SET LOCAL search_path` when scoped. PLOMID table functions
+  rejected inside explicit transactions fall back to the same validated read
+  outside a transaction with session `search_path`, reset, and discard on
+  failed reset.
+- **Controlled write:** approval digest/token, `sql:write`, idempotency claim,
+  single DML statement, transaction, `affected_rows`/`committed`; failed or
+  timed-out writes discard the connection and return
+  `WRITE_OUTCOME_UNCERTAIN` via safe error mapping.
+
+## HTTP security boundary
+
+- Loopback binds may run without bearer auth; non-loopback binds require TLS
+  cert/key and configured auth by default. Direct TLS file existence/regular
+  file is validated at startup.
+- `Host` and `Origin` are checked against configured allowlists by rmcp.
+- Bearer tokens are stored only as SHA-256 hex digests, compared in constant
+  time, with redacted debug output. Requests receive scopes, tenant, and an
+  optional schema allowlist through task-local identity.
+- `mcp:read` guards status/capabilities, `sql:read` query/explain,
+  `schema:read` metadata, `sql:write` controlled writes.
+- Per-subject 60-second rate windows and `http_concurrency` semaphore reject
+  overflow with `429`; body limit returns `413`; auth failures return
+  `401`/`403`; similar paths like `/mcp-invalid` return `404`.
+- Every response gets `x-content-type-options: nosniff`,
+  `x-frame-options: DENY`, `referrer-policy: no-referrer`.
+- `/healthz`, `/readyz`, `/metrics` are unauthenticated probes/metrics and
+  should be restricted at the network boundary where needed.
+
+## Tool response shape
+
+Successful tools return structured JSON via `CallToolResult::structured`
+(text JSON content plus `structuredContent`). `plomid.sql.query` returns:
+
+```json
+{
+  "schema_version": "1",
+  "data": {
+    "columns": [],
+    "rows": [],
+    "truncated": false,
+    "warnings": []
+  },
+  "meta": {
+    "request_id": "plomid-1",
+    "elapsed_ms": 1,
+    "truncated": false,
+    "warnings": [],
+    "retryable": false
+  }
+}
+```
+
+Backend errors map to stable `BACKEND_UNAVAILABLE`; uncertain write outcomes
+map to `WRITE_OUTCOME_UNCERTAIN`. Details stay in protected server logs.
+
+## Controlled writes
+
+`McpServer::claim_write` reserves idempotency keys in memory with a TTL and
+prunes expired entries. Writes run in a transaction and report `committed`;
+timeouts/errors after dispatch can leave outcome uncertain—never retry blindly.
+The reservation is in-process, not durable across restarts.
+
+## Detailed internals
+
+- [MCP server](/mcp-server)
+- [SQL policy and lexer](/sql-policy)
+- [Database adapter](/database-adapter)
+- [Transports](/transports)
+- [Security](/security)

@@ -1,0 +1,158 @@
+---
+title: "Development workflow"
+description: "Workspace layout, test-folder policy, coding standards, build/lint/test commands, and change checklist."
+---
+
+# Development workflow
+
+## Toolchain and workspace
+
+- Rust `1.99.0`, pinned in `rust-toolchain.toml`.
+- Workspace members:
+  - `.` (`plomid-mcp`): CLI binary and public facade re-exporting core modules.
+  - `crates/plomid-mcp-core`: configuration, database adapter, SQL policy,
+    MCP server/tools, transports, startup rendering.
+  - `crates/plomid-security`: authentication policy and request identity
+    primitives shared across transports.
+- `Cargo.lock` is committed and all verification commands use `--locked`.
+- Unsafe code is forbidden workspace-wide. Clippy `all` is deny at workspace
+  level; CI runs with `-D warnings`.
+
+## Repository map
+
+```text
+src/main.rs                         CLI dispatch and STDIO/HTTP startup
+crates/plomid-mcp-core/src/
+  cli.rs                            clap commands and env bindings
+  config.rs                         precedence, validation, capabilities
+  startup.rs                        ready panel rendering and logging
+  errors.rs                         public error primitives
+  mcp/mod.rs                        McpServer composition, prompt, idempotency
+  mcp/tools.rs                      tool handlers and error/result mapping
+  mcp/contracts.rs                  tool request/response JSON schemas
+  sql/mod.rs                        policy API exports
+  sql/contracts.rs                  SQL limits and request schemas
+  sql/lexer.rs                      quote/comment-aware scanner, splitter, substitution
+  sql/policy.rs                     read/write/schema policy and AST checks
+  database/mod.rs                   PlomidDatabase trait exports
+  database/adapter.rs               backend-neutral traits and data shapes
+  database/plomid.rs                PLOMID wire adapter, pooling, TLS, metadata
+  database/unconfigured.rs          safe unavailable backend
+  transport/mod.rs                  transport module boundary
+  transport/limited_stdio.rs        bounded STDIO line reader
+  transport/http.rs                 Axum/rmcp HTTP, auth, metrics, TLS, shutdown
+crates/plomid-security/src/lib.rs    auth policy, digest checks, task-local identity
+```
+
+## Test placement policy (important)
+
+**No inline tests in production source files.** Do not write `#[cfg(test)] mod
+tests { ... }`. Every module or crate keeps dedicated test files in its own
+`tests/` folder and declares them from the production module, for example:
+
+```rust
+#[cfg(test)]
+#[path = "tests/plomid.rs"]
+mod tests;
+```
+
+Current dedicated test files:
+
+```text
+crates/plomid-mcp-core/src/database/tests/plomid.rs
+crates/plomid-mcp-core/src/database/tests/live.rs
+crates/plomid-mcp-core/src/sql/tests/policy.rs
+crates/plomid-mcp-core/src/sql/tests/lexer.rs
+crates/plomid-mcp-core/src/mcp/tests/tools.rs
+crates/plomid-mcp-core/src/mcp/tests/server.rs
+crates/plomid-mcp-core/src/transport/tests/http.rs
+crates/plomid-mcp-core/src/transport/tests/limited_stdio.rs
+crates/plomid-mcp-core/src/tests/config.rs
+crates/plomid-mcp-core/src/tests/startup.rs
+crates/plomid-security/src/tests/auth.rs
+src/tests/cli.rs
+```
+
+There is intentionally no root-level `tests/` directory in this workspace.
+Place new tests under the corresponding module's `tests/` folder and declare
+them from the module file. Live tests may be marked `#[ignore]` and must
+document required environment variables.
+
+## Verification commands
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --workspace --release --locked
+python3 scripts/validate_docs.py
+python3 scripts/mcp_stdio_smoke.py target/release/plomid-mcp
+python3 scripts/mcp_http_smoke.py target/release/plomid-mcp
+python3 scripts/mcp_capability_conformance.py target/release/plomid-mcp
+git diff --check
+```
+
+Do not use `#[allow(...)]` or weakened assertions to bypass a failing check.
+Fix the root cause or report the limitation.
+
+## Coding standards
+
+1. **Safety invariants first:** preserve SQL read-only policy, schema policy,
+   limits, redaction, TLS verification, and controlled-write gating.
+2. **Bounded everything:** any new request field needs byte/count/time/limit
+   validation and tests.
+3. **Stable safe errors:** use MCP invalid params for client mistakes and
+   stable redacted categories (`BACKEND_UNAVAILABLE`,
+   `WRITE_OUTCOME_UNCERTAIN`) for backend failures. Log only safe classes.
+4. **No secret leakage:** never format `database_url`, bearer headers, auth
+   digests, approval tokens, SQL parameters, or rows into errors/logs.
+5. **Conservative parsing:** for SQL, prefer fail-closed parsing. Lexer changes
+   require tests for comments, quotes, dollar quotes, escape strings, nested
+   comments, and statement-boundary smuggling.
+6. **Schema changes:** keep request/response contracts compatible; when an
+   intentional contract change is required, update scripts, docs (`mcp-docs`
+   and `dev_docs`), and capability catalog together.
+7. **Dependencies:** verify an existing dependency already covers the need
+   before adding one; update `Cargo.lock` and run with `--locked`.
+
+## Adding a module or test file
+
+1. Create `src/<module>/` with `mod.rs` or files as appropriate.
+2. Create `src/<module>/tests/` and test files.
+3. Declare `#[cfg(test)] #[path = "tests/<name>.rs"] mod tests;` in the
+   production file or module.
+4. If tests need private access (e.g., private helpers), declare the tests
+   module from the same production module via `#[path]` so privacy remains
+   tight; otherwise test public behavior.
+5. Avoid duplicate/inline test fixtures; keep mock databases and config
+   helpers local to the test module that uses them.
+
+## Adding or modifying MCP tools
+
+Checklist:
+
+- [ ] Input schema derives `schemars::JsonSchema` and rejects unknown fields
+      where appropriate.
+- [ ] Authorization scope matches the operation (`mcp:read`, `sql:read`,
+      `schema:read`, `sql:write`).
+- [ ] Schema allowlist and identifier limits enforced before database calls.
+- [ ] Side-effect tools are route-disabled unless explicitly configured.
+- [ ] Errors mapped through safe helpers; uncertain write outcome kept
+      distinct.
+- [ ] Capabilities tool list and conformance scripts updated if the advertised
+      tool set changes.
+- [ ] Tests added in the owning module's `tests/` folder.
+- [ ] Public usage pages under `mcp-docs/` and internal notes under `dev_docs/`
+      updated.
+
+## Documentation sites
+
+Two Mintlify projects are checked in:
+
+- `mcp-docs/`: public usage, integration, configuration, operations, and
+  development guidance.
+- `dev_docs/`: internal engineering reference for maintainers.
+
+`scripts/validate_docs.py` validates both navigation trees, required pages,
+and internal links. Add new `.mdx` files to the corresponding `docs.json`
+navigation or validation fails as an orphan page.

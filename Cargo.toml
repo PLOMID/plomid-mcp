@@ -24,9 +24,6 @@ rmcp = { version = "3.5.1", features = ["server", "macros", "schemars", "transpo
 serde_json = "1.0"
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
-[dev-dependencies]
-plomid-security = { path = "crates/plomid-security" }
-tempfile = "3.23"
 
 [lints.rust]
 unsafe_code = "forbid"

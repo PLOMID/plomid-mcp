@@ -12,3 +12,6 @@ MCP client -> STDIO or Streamable HTTP -> rmcp server and tool policy
 The adapter is the only database boundary. PLOMID-MCP does not access storage
 files, private engine internals, or a side database. Read-only mode is the
 default. Controlled writes are a separately advertised and authorized feature.
+See [Request lifecycle](/architecture/request-lifecycle) for validation,
+schema policy, database fallback, and transport boundaries, and
+[Development overview](/development/overview) for the source/test layout.

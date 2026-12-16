@@ -1,0 +1,111 @@
+---
+title: "Testing architecture"
+description: "Module-local test layout, coverage map, test patterns, smoke/conformance scripts, live qualification, and evidence rules."
+---
+
+# Testing architecture
+
+## Policy
+
+- Production source files contain **no inline test bodies**.
+- Tests live in dedicated `tests/` folders next to the module/crate they test.
+- Test files are declared from the owning module with `#[cfg(test)]` plus
+  `#[path = "tests/<file>.rs"]` where privacy or file layout requires it.
+- There is no workspace-root `tests/` folder; each crate/module owns its test
+  files.
+- Live tests are marked `#[ignore]` and never run implicitly against a real
+  database.
+
+## Test map
+
+| Test file | Declared from | Coverage |
+|---|---|---|
+| `crates/plomid-mcp-core/src/sql/tests/policy.rs` | `sql/mod.rs` | Read families, leading comments, multi-statement/write/DDL rejection, data-modifying CTE, `EXPLAIN` mutations, `SELECT INTO`, lock clauses, E-string/dollar-tag smuggling, parameter/NUL limits, schema relation/function policy, controlled-write DML classification, approval/idempotency guards |
+| `crates/plomid-mcp-core/src/sql/tests/lexer.rs` | `sql/mod.rs` | Compatibility substitution only outside strings/comments/identifiers/dollar bodies, escape-string placeholders, repeated parameters, `$0`/missing/unused/NUL/unterminated rejection, invalid dollar tag handling |
+| `crates/plomid-mcp-core/src/database/tests/plomid.rs` | `database/plomid.rs` | Parameter substitution compatibility, escaping helpers, simple value parsing including non-finite numbers, explicit-transaction table-function classifier |
+| `crates/plomid-mcp-core/src/database/tests/live.rs` | `database/mod.rs` | Opt-in live PLOMID health, parameters, truncation, empty result metadata, invalid SQL, table-function fallback with and without schema scope; opt-in TLS verification |
+| `crates/plomid-mcp-core/src/mcp/tests/tools.rs` | `mcp/tools.rs` | Backend error redaction, uncertain-write distinct error, identifier validation, schema filtering/enforcement under task-local identity, query result envelope/warnings/truncation, backend error mapping |
+| `crates/plomid-mcp-core/src/mcp/tests/server.rs` | `mcp/mod.rs` | Server info/capabilities/instructions, unconfigured health, idempotency reservation duplicate/expiry |
+| `crates/plomid-mcp-core/src/transport/tests/http.rs` | `transport/http.rs` | Metrics guard drop, MCP path matching, in-process HTTP probes/headers/auth 401/403/404/metrics, non-loopback TLS rejection |
+| `crates/plomid-mcp-core/src/transport/tests/limited_stdio.rs` | `transport/limited_stdio.rs` | Per-line limit framing, multiple messages, oversized line rejection, chunk boundary counting |
+| `crates/plomid-mcp-core/src/tests/config.rs` | `config.rs` | URL requirement/redaction/scheme, HTTP limit/host/origin/TTL validation, TLS pair and filesystem validation, unknown TOML keys, CLI precedence, capabilities and write gating |
+| `crates/plomid-mcp-core/src/tests/startup.rs` | `startup.rs` | Secret-free plain ready panel, color palette, bounded ASCII wordmark |
+| `crates/plomid-security/src/tests/auth.rs` | `plomid-security/src/lib.rs` | Required/empty token policy, invalid auth fields, digest authentication, case-insensitive scheme, malformed/missing/unknown token errors, constant-time digest compare, redacted debug, task-local scope authorization |
+| `src/tests/cli.rs` | `src/lib.rs` | Root launcher subcommand parsing, shared settings accepted after subcommands, unknown subcommand rejection, binary name/version and public facade re-exports |
+
+## Test patterns
+
+- **Privacy-focused module tests:** test files are declared as children of the
+  module they exercise, so private helpers (`quote_identifier`,
+  `is_explicit_txn_table_function_error`, `is_mcp_path`, metrics guard,
+  `validate_identifier`, etc.) can be tested without widening public API.
+- **Mock database:** `mcp/tests/tools.rs` implements `PlomidDatabase` with a
+  `MockDatabase` to test result envelopes and redaction without a live server.
+- **In-process HTTP:** `transport/tests/http.rs` starts `transport::http::serve`
+  on a loopback ephemeral port, exercises real TCP requests, and aborts the
+  server task. The server's shutdown signal watcher is cleaned up when the
+  test runtime drops.
+- **No network in default tests:** all default workspace tests are local and
+  deterministic; DB connections are only attempted by ignored live tests or
+  explicit smoke scripts.
+
+## Commands
+
+```bash
+# Default workspace tests (3 root + 52 passed + 2 ignored in core, 7 in security at time of writing)
+cargo test --workspace --all-targets --all-features --locked
+
+# Formatting and lint gate
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# Release build
+cargo build --workspace --release --locked
+```
+
+## Scripted transport and protocol checks
+
+Scripts exercise the compiled binary, not mocks:
+
+```bash
+python3 scripts/mcp_stdio_smoke.py target/release/plomid-mcp
+python3 scripts/mcp_http_smoke.py target/release/plomid-mcp
+python3 scripts/mcp_capability_conformance.py target/release/plomid-mcp
+```
+
+They verify negotiation, tool/prompt discovery, invalid SQL/arguments,
+unknown tool/prompt errors, STDIO body limit and stdout purity, HTTP probes,
+Host/Origin rejection, JSON/body limits, metrics, auth 401/403, clean shutdown,
+and secret redaction in STDERR.
+
+When `PLOMID_MCP_SMOKE_DATABASE_URL` is set, the STDIO/HTTP smoke scripts also
+run a live parameterized query and readiness check.
+
+## Live qualification
+
+```bash
+export PLOMID_TEST_DATABASE_URL='postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE'
+export PLOMID_MCP_SMOKE_DATABASE_URL="$PLOMID_TEST_DATABASE_URL"
+
+cargo test -p plomid-mcp-core -- --ignored --nocapture
+```
+
+Optional TLS: `PLOMID_TEST_TLS_DATABASE_URL` plus trusted CA in
+`SSL_CERT_FILE`. Endpoint harness:
+
+```bash
+python3 scripts/live_plomid_qualification.py \
+  --url http://127.0.0.1:8080 \
+  --workers 8
+```
+
+See [Live qualification](/live-qualification) for environment, server
+startup, flags, and release gate.
+
+## Evidence and limitations
+
+Record exact commands, versions, exit codes, passed/failed/ignored counts.
+Compilation is not live integration; scripted STDIO checks do not validate
+HTTP and vice versa. Default tests do not prove absence of vulnerabilities.
+Cross-platform runner qualification and full TLS endpoint qualification remain
+separate release gates when not configured locally.

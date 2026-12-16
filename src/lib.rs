@@ -13,3 +13,7 @@
 //! Public compatibility facade for the `plomid-mcp-core` implementation crate.
 
 pub use plomid_mcp_core::{cli, config, database, errors, mcp, sql, startup, transport};
+
+#[cfg(test)]
+#[path = "tests/cli.rs"]
+mod tests;

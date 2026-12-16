@@ -91,8 +91,9 @@ cargo build --release --locked
 
 Replace the URL placeholders with your host, database, and credentials. Use a
 protected environment or secret store for real credentials. `validate` checks
-configuration; `doctor` checks live connectivity. STDIO protocol messages use
-stdout and diagnostics use stderr. For local PLOMID, follow its supported
+configuration; `doctor` checks live connectivity and exits non-zero when the
+database is unavailable. STDIO protocol messages use stdout and diagnostics
+use stderr. For local PLOMID, follow its supported
 [quickstart](https://github.com/plomid/plomid/blob/main/docs/v0.1.0/getting-started/quickstart.mdx)
 and use an isolated test data directory.
 
@@ -249,9 +250,11 @@ and row must exist; names and values below are illustrative placeholders):
 ```
 
 On success, the result reports `data.affected_rows` and `data.committed`. Only
-one DML statement is accepted; administrative, transaction, and multi-statement
-SQL are not part of this workflow. A timeout during commit can leave the
-outcome uncertain—check database state before retrying with a new key. See the
+one DML statement (`INSERT`, `UPDATE`, `DELETE`, or `MERGE`) is accepted;
+`COPY`, `TRUNCATE`, administrative, transaction, and multi-statement SQL are
+not part of this workflow. A timeout during write/commit can leave the outcome
+uncertain and maps to `WRITE_OUTCOME_UNCERTAIN`—verify database state before
+retrying with a new key. See the
 [write-tool contract](mcp-docs/tools/write-contract.mdx) for the same safeguards.
 
 ## Configuration
@@ -265,10 +268,10 @@ values override TOML. `--config` / `PLOMID_MCP_CONFIG` selects a file.
 | `database_url` | `PLOMID_DATABASE_URL` / `--database-url` | Unset | Required in read-only mode; PostgreSQL URL. |
 | `mode` | `PLOMID_MCP_MODE` / `--mode` | `read-only` | `read-only` or `controlled-write`. |
 | `bind` | `PLOMID_MCP_BIND` / `--bind` | `127.0.0.1:8080` | Non-loopback requires direct TLS. |
-| `allowed_hosts` | `PLOMID_MCP_ALLOWED_HOSTS` / `--allowed-hosts` | `localhost,127.0.0.1,::1` | HTTP Host allowlist. |
-| `allowed_origins` | `PLOMID_MCP_ALLOWED_ORIGINS` / `--allowed-origins` | `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*` | Browser Origin allowlist. |
+| `allowed_hosts` | `PLOMID_MCP_ALLOWED_HOSTS` / `--allowed-hosts` | `localhost,127.0.0.1,::1` | HTTP Host allowlist; no empty entries. |
+| `allowed_origins` | `PLOMID_MCP_ALLOWED_ORIGINS` / `--allowed-origins` | `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*` | Browser Origin allowlist; no empty entries. |
 | `auth.required` | TOML only | False loopback; true remote | Remote default requires token identities; explicitly setting false disables that protection. |
-| `auth.tokens[]` | TOML only | None | `token_sha256`, required `subject`, optional `tenant`, `scopes` (default `[]`), `schemas` (default `[]`). Never store raw token. |
+| `auth.tokens[]` | TOML only | None | `token_sha256` (64 hex), required non-empty `subject`, optional `tenant`, `scopes` (default `[]`), `schemas` (default `[]`). Empty entries and unknown keys rejected. Never store raw token. |
 | `max_request_body_bytes` | `PLOMID_MCP_MAX_BODY_BYTES` / `--max-request-body-bytes` | 4 MiB | Valid 1 byte–64 MiB. |
 | `max_rows` | `PLOMID_MCP_MAX_ROWS` / `--max-rows` | 1,000 | Valid 1–100,000; SQL tool maximum 10,000. |
 | `max_result_bytes` | `PLOMID_MCP_MAX_RESULT_BYTES` / `--max-result-bytes` | 8 MiB | Valid 1 byte–256 MiB. |
@@ -278,13 +281,14 @@ values override TOML. `--config` / `PLOMID_MCP_CONFIG` selects a file.
 | `rate_limit_per_minute` | `PLOMID_MCP_RATE_LIMIT_PER_MINUTE` / `--rate-limit-per-minute` | 600 | Valid 1–1,000,000 requests per principal/minute. |
 | `write_enabled` | `PLOMID_MCP_WRITE_ENABLED` / `--write-enabled` | `false` | Requires controlled-write mode and approval digest. |
 | `write_approval_token_sha256` | `PLOMID_MCP_WRITE_APPROVAL_TOKEN_SHA256` / `--write-approval-token-sha256` | Unset | SHA-256 digest; never raw token. |
-| `write_approval_ttl_secs` | `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` / `--write-approval-ttl-secs` | 300 | Idempotency-key reservation lifetime. |
-| `tls_cert`, `tls_key` | `PLOMID_MCP_TLS_CERT`, `PLOMID_MCP_TLS_KEY` / `--tls-cert`, `--tls-key` | Unset | Configure together for HTTPS. |
+| `write_approval_ttl_secs` | `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` / `--write-approval-ttl-secs` | 300 | Idempotency-key reservation lifetime; valid 1–2,592,000 seconds. |
+| `tls_cert`, `tls_key` | `PLOMID_MCP_TLS_CERT`, `PLOMID_MCP_TLS_KEY` / `--tls-cert`, `--tls-key` | Unset | Configure together for HTTPS; files must exist as regular readable files. |
 | `log_level` | `RUST_LOG` / `--log-level` | `info` | Diagnostics go to stderr: colorized human-readable output in a terminal, JSON when redirected. Set `NO_COLOR` to disable terminal color. |
 
-SQL tool limits also include 256 KiB SQL, 64 parameters up to 64 KiB each, and
-120 seconds maximum timeout. See [example TOML](plomid-mcp.example.toml) and
-the [configuration reference](mcp-docs/configuration/reference.mdx).
+SQL tool limits also include 256 KiB SQL, 64 parameters up to 64 KiB each,
+and 120 seconds maximum timeout. Unknown TOML keys are rejected at startup.
+See [example TOML](plomid-mcp.example.toml) and the
+[configuration reference](mcp-docs/configuration/reference.mdx).
 
 Local HTTP startup:
 
@@ -306,13 +310,14 @@ approval, identity authorization, and database privileges.
 
 | Boundary | Behavior |
 |---|---|
-| Query policy | Parser-backed classification enforces one statement and blocks mutations, administration, transactions, and data-modifying CTEs from read tools. |
-| Parameters | Bounded values use protocol binding where supported; lexical-aware compatibility substitution is reported in warnings. |
-| Limits | SQL/parameter size, execution time, rows, result bytes, pool, and concurrency are bounded. |
-| HTTP identity | Bearer tokens are stored as SHA-256 digests; scopes authorize tool classes and schema lists can limit visibility. Database grants remain decisive. |
-| TLS | Database chain and hostname are verified. Remote HTTP requires a server certificate/key. No insecure verification fallback exists. |
-| Redaction | Credentials, raw backend errors, and client-controlled peer identity are not exposed in MCP results or ordinary logs. |
-| Controlled writes | Off by default: requires controlled-write mode, `write_enabled`, approval digest/token, 16–256 byte idempotency key, permitted DML, authenticated HTTP `sql:write` scope, and database write grants. |
+| Query policy | Comment/quote/E-string/dollar-quote-aware lexer plus parser-backed classification enforces one statement and blocks mutations, administration, transactions, data-modifying CTEs, `SELECT INTO`, `EXPLAIN` mutations, and row locks from read tools. |
+| Schema policy | Authenticated schema allowlists restrict qualified relations/functions and apply scoped `search_path`; database grants remain decisive. |
+| Parameters | Bounded values use protocol binding where supported; lexical-aware compatibility substitution (rejecting `$0`/missing/unused/NUL) is reported in warnings. |
+| Limits | SQL/parameter size, NUL/size checks, execution time, rows, result bytes, pool, query/HTTP concurrency, rate, body, and STDIO frame sizes are bounded. |
+| HTTP identity | Bearer tokens are stored as SHA-256 digests, compared in constant time, excluded from debug output; scopes authorize tool classes and schema lists limit visibility. Security headers are added to responses. |
+| TLS | Database chain and hostname are verified. Remote HTTP requires a server certificate/key pair; TLS files are validated at startup. No insecure verification fallback exists. |
+| Redaction | Credentials, raw backend errors, SQL parameters, rows, and client-controlled peer identity are not exposed in MCP results or ordinary logs. Backend errors map to `BACKEND_UNAVAILABLE`; uncertain writes map to `WRITE_OUTCOME_UNCERTAIN`. |
+| Controlled writes | Off by default: requires controlled-write mode, `write_enabled`, approval digest/token (constant-time), 16–256 byte idempotency key, single DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), authenticated HTTP `sql:write` scope, schema policy, and database write grants. `COPY`/`TRUNCATE` rejected. Failed/timeout writes discard connections and require state verification before retry. |
 
 Prompts are not authorization. Use least-privilege database grants and an
 authorized disposable database when qualifying writes.
@@ -428,36 +433,47 @@ Re-run local checks:
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --locked
+cargo test --workspace --all-targets --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo build --workspace --release --locked
 python3 scripts/mcp_stdio_smoke.py target/release/plomid-mcp
 python3 scripts/mcp_http_smoke.py target/release/plomid-mcp
+python3 scripts/mcp_capability_conformance.py target/release/plomid-mcp
 python3 scripts/validate_docs.py
 ```
 
-[`tests/plomid_live.rs`](tests/plomid_live.rs) has ignored live tests requiring
-an explicitly authorized `PLOMID_TEST_DATABASE_URL`; the TLS case additionally
-needs `PLOMID_TEST_TLS_DATABASE_URL` and verified `SSL_CERT_FILE`. The
-[`scripts/live_plomid_qualification.py`](scripts/live_plomid_qualification.py)
+Rust tests live only in dedicated module/crate `tests/` folders (no inline
+tests and no workspace-root `tests/` directory); see
+[`dev_docs/development.mdx`](dev_docs/development.mdx) for the layout.
+[`crates/plomid-mcp-core/src/database/tests/live.rs`](crates/plomid-mcp-core/src/database/tests/live.rs)
+has ignored live tests requiring an explicitly authorized
+`PLOMID_TEST_DATABASE_URL`; run them with
+`cargo test -p plomid-mcp-core -- --ignored --nocapture`. The TLS case
+additionally needs `PLOMID_TEST_TLS_DATABASE_URL` and verified `SSL_CERT_FILE`.
+The [`scripts/live_plomid_qualification.py`](scripts/live_plomid_qualification.py)
 harness accepts an authorized MCP HTTP endpoint via `--url` or
 `PLOMID_MCP_QUALIFICATION_URL`; it checks query/error behavior, concurrency,
 timeout and cancellation recovery. These do not run in default workspace tests
-or automatically in every CI job.
+or automatically in every CI job. `scripts/validate_docs.py` validates both
+`mcp-docs/` and `dev_docs/` navigation, required pages, frontmatter, orphans,
+and internal links.
 
 ## Troubleshooting
 
 | Symptom | Check |
 |---|---|
 | Database URL required | Set `PLOMID_DATABASE_URL` or TOML `database_url`. |
-| `doctor` or `/readyz` fails | Check PLOMID, host/port/database, credentials, and container routing. |
+| `validate` fails | Check unknown TOML keys, bounds, TTL range, auth entries, TLS file paths, and non-loopback TLS requirement. |
+| `doctor` exits non-zero or `/readyz` fails | Check PLOMID, host/port/database, credentials, and container routing. |
 | TLS chain/name failure | Trust the CA with `SSL_CERT_FILE`; connect with a name in the certificate SAN. Never disable verification. |
 | HTTP 401 | Supply a configured bearer token. |
-| HTTP 403 | Check token digest, scope, and schema allowlist. |
+| HTTP 403 | Check token digest, Host/Origin allowlists, scope, and schema allowlist. |
+| HTTP 429 | Per-subject rate limit or HTTP concurrency limit exceeded; back off. |
 | `BACKEND_UNAVAILABLE` | Inspect protected diagnostics; raw backend details are hidden intentionally. |
-| SQL policy rejection | Check mode, statement class, schema scope, parameters, and documented limits. |
+| `WRITE_OUTCOME_UNCERTAIN` | Verify database state with a safe read before retrying with a new idempotency key. |
+| SQL policy rejection | Check mode, statement class, schema scope, parameters, NUL bytes, and documented limits. |
 | Container cannot reach database | Use a reachable host address or shared-network service name, not container localhost. |
-| STDIO protocol error | Launch `plomid-mcp stdio` directly; keep stdout protocol-only. |
+| STDIO protocol error | Launch `plomid-mcp stdio` directly; keep stdout protocol-only; check the 4 MiB frame limit. |
 
 ## Development and contributing
 
@@ -470,10 +486,14 @@ The workspace contains the root launcher, reusable
 [HTTP transport](crates/plomid-mcp-core/src/transport/http.rs).
 
 Preserve tool contracts, SQL safety, execution bounds, transport behavior, and
-credential redaction. Read [`CONTRIBUTING.md`](CONTRIBUTING.md), the
+credential redaction. Read [`CONTRIBUTING.md`](CONTRIBUTING.md), the public
+[mcp-docs](mcp-docs/index.mdx) usage/development docs, the internal
+[dev_docs](dev_docs/index.mdx) engineering reference, the
 [tool catalog](mcp-docs/tools/catalog.mdx),
 [write-tool contract](mcp-docs/tools/write-contract.mdx), and
-[security reporting guidance](SECURITY.md).
+[security reporting guidance](SECURITY.md). Rust tests are kept only in
+dedicated `tests/` folders inside crates/modules—never inline in source and
+never in a workspace-root `tests/` directory.
 
 Licensed under [Apache License 2.0](LICENSE). For database installation and
 behavior, see the [PLOMID repository](https://github.com/plomid/plomid). For

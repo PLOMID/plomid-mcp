@@ -1,0 +1,112 @@
+---
+title: "PLOMID-MCP Internal Developer Docs"
+description: "Engineering map, invariants, test layout, and internal reference entry point for PLOMID-MCP."
+---
+
+# PLOMID-MCP Internal Developer Docs
+
+PLOMID-MCP is a standalone Rust MCP adapter. It does not read PLOMID storage
+files, link engine internals, or bundle a database. Every database operation
+crosses the `PlomidDatabase` trait. This site is the internal engineering
+reference; public user/integration documentation lives in `mcp-docs/`.
+
+## Documentation map
+
+- [Architecture](/architecture): boundaries, flow, invariants.
+- [Configuration](/configuration): precedence, validation, secret handling.
+- [Development](/development): workspace map, test-folder policy, coding
+  standards, change checklist.
+- [Testing](/testing): test map, patterns, scripts, live qualification,
+  evidence rules.
+- [Operations](/operations): logs, metrics, probes, limits, lifecycle, DB
+  recycling/discard rules.
+- [Security](/security): trust boundaries, auth/SQL/transport/DB hardening,
+  known limits.
+- [MCP server internals](/mcp-server): `McpServer`, routing, tool handlers,
+  result envelopes, errors, idempotency.
+- [SQL policy](/sql-policy): lexer, splitting, classification, read safety,
+  schema policy, substitution, write validation.
+- [Database adapter](/database-adapter): pool/TLS, read fallback, row types,
+  metadata, controlled writes.
+- [Transports](/transports): STDIO framing, HTTP middleware/routes/metrics/TLS,
+  shutdown.
+- [Live qualification](/live-qualification): opt-in live tests, smokes,
+  endpoint harness, release gate.
+- [Review checklist](/review-checklist): change/release verification checklist.
+
+## Source map
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs` | CLI entrypoint and STDIO/HTTP lifecycle dispatch |
+| `crates/plomid-mcp-core/src/cli.rs` | clap commands/args: `stdio`, `http`, `validate`, `capabilities`, `doctor` |
+| `crates/plomid-mcp-core/src/config.rs` | TOML/env/CLI precedence, validation, capabilities |
+| `crates/plomid-mcp-core/src/startup.rs` | interactive ready panel + STDIO readiness log |
+| `crates/plomid-mcp-core/src/errors.rs` | public error primitives (`PublicError`) |
+| `crates/plomid-mcp-core/src/mcp/` | rmcp server, prompts, tool handlers, response contracts |
+| `crates/plomid-mcp-core/src/sql/` | lexer, read/write/schema policy, request contracts |
+| `crates/plomid-mcp-core/src/database/` | `PlomidDatabase` trait, PLOMID wire adapter, unconfigured adapter |
+| `crates/plomid-mcp-core/src/transport/` | limited STDIO reader and Streamable HTTP/HTTPS service |
+| `crates/plomid-security/src/lib.rs` | auth policy, bearer identities, scopes, digest comparison, task-local identity |
+| `scripts/` | STDIO/HTTP smoke, capability conformance, live qualification, packaging/docs validation, upgrade/rollback |
+| `mcp-docs/` | public user and integration docs |
+| `dev_docs/` | this internal developer docs site |
+
+## Test layout
+
+Tests are **not inline** in production source and there is **no root-level
+`tests/` directory**. Each module/crate owns dedicated test files in its own
+`tests/` folder, declared by `#[cfg(test)] #[path = "tests/<file>.rs"] mod ...;`
+where needed:
+
+```text
+crates/plomid-mcp-core/src/database/tests/plomid.rs
+crates/plomid-mcp-core/src/database/tests/live.rs
+crates/plomid-mcp-core/src/sql/tests/policy.rs
+crates/plomid-mcp-core/src/sql/tests/lexer.rs
+crates/plomid-mcp-core/src/mcp/tests/tools.rs
+crates/plomid-mcp-core/src/mcp/tests/server.rs
+crates/plomid-mcp-core/src/transport/tests/http.rs
+crates/plomid-mcp-core/src/transport/tests/limited_stdio.rs
+crates/plomid-mcp-core/src/tests/config.rs
+crates/plomid-mcp-core/src/tests/startup.rs
+crates/plomid-security/src/tests/auth.rs
+src/tests/cli.rs
+```
+
+Live tests are ignored by default and require `PLOMID_TEST_DATABASE_URL` (and
+optionally `PLOMID_TEST_TLS_DATABASE_URL` with trusted `SSL_CERT_FILE`).
+
+## Core invariants
+
+1. STDOUT carries MCP protocol frames only in STDIO mode; logs go to STDERR.
+2. Never emit database URLs, bearers, passwords, approval tokens, SQL
+   parameters, rows, or raw backend errors to clients or ordinary logs.
+3. Validate one SQL statement and its size/parameter/timeout limits before
+   dispatch, using a comment/quote/dollar-quote/E-string-aware lexer.
+4. Database grants remain authoritative even when MCP policy denies earlier.
+5. `plomid.sql.execute` exists only in configured controlled-write mode and
+   requires `sql:write`, approval token, unique idempotency key, schema policy,
+   single DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), and database grants.
+6. Uncertain write outcomes return `WRITE_OUTCOME_UNCERTAIN`; never blindly
+   retry.
+7. HTTP `/mcp` (and `/mcp/*`) is the only MCP route; `/healthz`, `/readyz`,
+   `/metrics` are probes/metrics.
+8. Non-loopback HTTP binds require direct TLS and configured auth by default.
+9. Tests live only in dedicated module/crate `tests/` folders, never inline.
+10. Update `mcp-docs/` and `dev_docs/` with behavior/contract changes;
+    `scripts/validate_docs.py` validates both sites.
+
+## Build and test
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --workspace --release --locked
+python3 scripts/validate_docs.py
+git diff --check
+```
+
+See [Live qualification](/live-qualification) for testing against a real PLOMID
+server and [Review checklist](/review-checklist) for release gates.

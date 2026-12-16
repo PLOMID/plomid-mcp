@@ -1,0 +1,141 @@
+---
+title: "Live qualification"
+description: "Run live PLOMID adapter, STDIO/HTTP smoke, capability conformance, endpoint qualification, packaging, and upgrade/rollback checks."
+---
+
+# Live qualification
+
+Live tests are opt-in and require an authorized disposable PLOMID endpoint.
+Never point tests or qualification scripts at production data.
+
+## Environment
+
+```bash
+export PLOMID_TEST_DATABASE_URL='postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE'
+export PLOMID_MCP_SMOKE_DATABASE_URL="$PLOMID_TEST_DATABASE_URL"
+# Optional TLS test plus trusted CA:
+# export PLOMID_TEST_TLS_DATABASE_URL='postgresql://USER:PASSWORD@db.example/plomid?sslmode=require'
+# export SSL_CERT_FILE=/path/to/plomid-ca.pem
+```
+
+## Adapter live tests
+
+Live tests live with the database adapter at
+`crates/plomid-mcp-core/src/database/tests/live.rs` and are marked `#[ignore]`.
+Run them with:
+
+```bash
+cargo test -p plomid-mcp-core -- --ignored --nocapture
+```
+
+Or for a specific test:
+
+```bash
+cargo test -p plomid-mcp-core database::live_tests::live_plomid_read_query_parameters_limits_and_errors -- --ignored --nocapture
+```
+
+Coverage:
+
+- health connected + server version;
+- parameterized query (`SELECT $1::integer AS answer`, parameter `"42"`);
+- bounded/truncated rows;
+- empty result preserving column metadata;
+- invalid SQL error;
+- observability table-function fallback (`SELECT * FROM plomid_stat_counters()`)
+  with empty allowed schemas and with `["public"]`;
+- optional TLS endpoint health, parameterized query, empty metadata, invalid
+  SQL with certificate verification via trusted CA.
+
+The TLS test runs only when `PLOMID_TEST_TLS_DATABASE_URL` is set and the CA is
+trusted (`SSL_CERT_FILE`). No certificate-verification bypass exists; a failed
+TLS verification is a real failure.
+
+## Transport smokes
+
+Build the binary first, then exercise the compiled process:
+
+```bash
+cargo build --workspace --locked
+python3 scripts/mcp_stdio_smoke.py target/debug/plomid-mcp
+python3 scripts/mcp_http_smoke.py target/debug/plomid-mcp
+python3 scripts/mcp_capability_conformance.py target/debug/plomid-mcp
+```
+
+With `PLOMID_MCP_SMOKE_DATABASE_URL` set, STDIO/HTTP smokes also exercise a live
+parameterized query and readiness. The capability conformance suite covers
+STDIO, HTTP, and HTTP auth (including 401/403, Host/Origin, malformed/oversized
+requests, stateless discovery, and stderr redaction) without requiring a live
+database.
+
+## Endpoint qualification
+
+Start the HTTP server against live PLOMID:
+
+```bash
+PLOMID_DATABASE_URL="$PLOMID_TEST_DATABASE_URL" \
+  target/debug/plomid-mcp --bind 127.0.0.1:8080 http
+```
+
+In another shell:
+
+```bash
+python3 scripts/live_plomid_qualification.py \
+  --url http://127.0.0.1:8080 \
+  --workers 8
+```
+
+Checks initialize, status connectivity, parameterized query, invalid SQL
+rejection, concurrent bounded workload, query timeout and recovery, mid-flight
+disconnect and recovery, and bounded connectivity-failure behavior. Add
+`--token` / `--limited-token` for authenticated HTTP deployments. This harness
+is separate from default workspace tests and must run in the release
+environment when live qualification is required.
+
+## Packaging and upgrade/rollback
+
+```bash
+python3 scripts/validate_package.py dist/<archive>
+# Windows stdio-only package qualification:
+python3 scripts/validate_package.py dist/<archive>.zip --stdio-only
+```
+
+`validate_package.py` verifies archive SHA-256, safe members, executable
+version, bundled docs/license/SBOM/example config, config validation, STDIO
+smoke, and full capability conformance unless `--stdio-only`.
+
+When a distinct previous archive exists:
+
+```bash
+python3 scripts/upgrade_rollback_qualification.py \
+  --current dist/<current-archive> \
+  --previous dist/<previous-archive>
+```
+
+It checks configuration/state preservation, interrupted replacement recovery,
+protocol smoke, and rollback. The first release cannot run this gate until a
+previous published package exists.
+
+## Default workspace test gate
+
+Default tests do not require network/database and run from module-local
+`tests/` folders only (no inline tests, no workspace-root `tests/`):
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --workspace --release --locked
+python3 scripts/validate_docs.py
+git diff --check
+```
+
+Expected ignored live tests: two in `plomid-mcp-core` (standard live adapter
+and TLS). Report them separately from passed tests; do not present skipped or
+unrun checks as passes.
+
+## Evidence rules
+
+Record exact commands, toolchain versions, exit codes, passed/failed/ignored
+counts, and any infrastructure blockers (no TLS endpoint, no disposable DB,
+no hosted runner packages). Compilation is not runtime support; mock/unit
+tests are not live PLOMID integration.

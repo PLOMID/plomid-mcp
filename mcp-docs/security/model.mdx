@@ -1,15 +1,56 @@
 ---
 title: "Security model"
-description: "Trust boundaries, authorization, transport, and secret handling."
+description: "Trust boundaries, authorization, transport, SQL policy, and secret handling."
 ---
 
-The client, server process, configuration filesystem, and PLOMID endpoint are
-distinct boundaries. SQL is lexically bounded and read-only policy is enforced
-before the adapter; database read-only grants remain required. Remote requests
-use bearer token digests, scopes, optional schema allowlists, Host/Origin
-validation, and TLS for non-loopback binding. The server exposes no shell or
-filesystem execution tools.
+# Security model
 
-Database and model-facing content is untrusted data and cannot change policy.
-Report suspected vulnerabilities through the repository security process; no
-public SLA or certification is claimed.
+The client, server process, configuration filesystem, and PLOMID endpoint are
+distinct boundaries. Database and model-facing content is untrusted data and
+cannot change server policy.
+
+## SQL and schema policy
+
+- SQL input is bounded (256 KiB, ≤ 64 parameters of ≤ 64 KiB each, NUL-byte
+  rejection) and must be one statement.
+- A comment/quote-aware lexer handles nested comments, doubled quotes,
+  PostgreSQL `E'...'` escape strings, quoted identifiers, and valid dollar-quote
+  tags so hidden statements/keywords cannot bypass classification.
+- Read-only mode allows reads, `EXPLAIN`, and session reads; mutations, DDL/DCL,
+  transaction control, data-modifying CTEs, `EXPLAIN` of mutations,
+  `SELECT ... INTO`, and row-lock clauses are rejected. Unparseable
+  `WITH`/`EXPLAIN` input fails closed.
+- Schema allowlists restrict qualified relations/functions and apply scoped
+  `search_path`; database roles and grants remain authoritative.
+- Controlled writes are off by default and require explicit mode+flag, approval
+  digest/token verified in constant time, `sql:write`, unique idempotency key,
+  single DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), schema policy, and database
+  write grants. `COPY`/`TRUNCATE` are rejected.
+- Failed/timed-out database operations discard connections instead of recycling
+  uncertain state; pool recycling resets session `search_path`.
+
+## Transport and authorization
+
+- HTTP bearer tokens are stored only as SHA-256 digests, compared in constant
+  time, and excluded from debug/error/log output. Identities carry scopes,
+  tenant context, and optional schema allowlists through request-local state.
+- Loopback HTTP may run without bearer auth; non-loopback binds require direct
+  TLS and configured auth by default. Host/Origin validation, body limits,
+  per-subject rate limits, and request concurrency apply to MCP traffic.
+- Defensive response headers are set; probes/metrics are unauthenticated and
+  should be restricted at the network boundary if needed.
+- STDIO keeps STDOUT protocol-only, bounds frames to 4 MiB, and writes logs to
+  STDERR.
+
+## Redaction and secrets
+
+Database URLs, passwords, bearer tokens/digests, approval tokens, SQL
+text/parameters, returned rows, and raw backend errors are excluded from
+client errors and ordinary logs. Backend failures map to `BACKEND_UNAVAILABLE`
+and uncertain writes to `WRITE_OUTCOME_UNCERTAIN`.
+
+The server exposes no shell or filesystem execution tools and has no telemetry
+vendor dependency. Report suspected vulnerabilities through the repository
+security process; no public SLA or certification is claimed. See
+[Security limitations](/security/limitations) and
+[Authentication and authorization](/integration/authentication).

@@ -1,0 +1,125 @@
+---
+title: "Operations internals"
+description: "Logging behavior, metrics semantics, probe endpoints, resource controls, shutdown, and operator diagnostics."
+---
+
+# Operations internals
+
+## Logging
+
+`Config::init_logging` initializes `tracing_subscriber`:
+
+- Filter: `<log_level>,rmcp=off` (default `info`). `rmcp` is disabled because
+  it can log peer-controlled values.
+- Destination: STDERR only, keeping STDIO STDOUT protocol-clean.
+- Terminal: pretty format, ANSI colors unless `NO_COLOR` is set.
+- Redirected/container output: compact JSON with ANSI disabled.
+- HTTP request spans carry generated request IDs (`http-<n>`), method, and
+  path. They do not carry headers, SQL, parameters, rows, or connection URLs.
+- Backend failures log only safe classes (`backend_operation_failed`,
+  `write_outcome_uncertain`) without error text.
+- `startup::report_ready` prints the PLOMID ready panel only when STDERR is a
+  terminal, with `NO_COLOR` support.
+
+## HTTP endpoints
+
+### `GET /healthz`
+
+Returns `200 ok\n`. It reports only process liveness and does not touch the
+database.
+
+### `GET /readyz`
+
+Calls `PlomidDatabase::health()` with a 2-second timeout:
+
+- `Ok(health)` with `connected == true` → `200 ready\n`
+- timeout, error, or disconnected backend → `503 database unavailable\n`
+
+Response bodies are generic and never include connection details.
+
+### `GET /metrics`
+
+Returns Prometheus text format (`text/plain; version=0.0.4`) with aggregate
+low-cardinality values:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `plomid_http_requests_total` | counter | Requests observed by the observe middleware |
+| `plomid_http_responses_4xx_total` | counter | Responses with 4xx status |
+| `plomid_http_responses_5xx_total` | counter | Responses with 5xx status |
+| `plomid_http_active_requests` | gauge | In-flight observed requests (including the current metrics request while being served) |
+| `plomid_http_auth_failures_total` | counter | Missing/invalid auth failures in the middleware |
+| `plomid_http_request_duration_ms_total` | counter | Sum of request durations in milliseconds, added when the active guard drops |
+
+Counter increments use relaxed atomics. The observe middleware also injects
+defensive headers on responses: `x-content-type-options: nosniff`,
+`x-frame-options: DENY`, `referrer-policy: no-referrer`.
+
+`/healthz`, `/readyz`, and `/metrics` are not behind bearer auth. Protect them
+at the proxy/network boundary if deployment policy requires it.
+
+## HTTP request controls
+
+Middleware/resource layers for `/mcp` and `/mcp/*`:
+
+1. **Observe** (outermost): request ID, metrics, active request guard, traced
+   span, response headers.
+2. **Authenticate:** only applies when `is_mcp_path(path)` (`/mcp` or
+   `/mcp/*`); distinguishes missing/malformed auth (`401`) from unknown token
+   (`403`), increments auth failure metric.
+3. **Rate limit:** fixed 60-second window per authenticated subject; stale
+   windows are pruned on each check; overflow returns `429`.
+4. **Concurrency:** non-blocking semaphore permit for `http_concurrency`;
+   overflow returns `429`.
+5. **Identity scope:** wraps the request future with task-local
+   `RequestIdentity` used by tool authorization and schema policy.
+6. **rmcp transport config:** allowed hosts/origins with origin validation,
+   JSON response mode, no legacy session mode, max body bytes.
+
+Oversized bodies are rejected by rmcp as `413`; malformed JSON yields
+`400`/`415`/`422` per transport parsing. Similar paths like `/mcp-invalid` are
+not treated as MCP paths and return `404`.
+
+## Resource limits
+
+- SQL: 256 KiB SQL, 64 parameters × 64 KiB, row limit 1–10,000 then capped by
+  `max_rows`, encoded result bounded by `max_result_bytes`, timeout up to
+  120s.
+- Database: pool `pool_size`, query semaphore `max_concurrent_queries`, 5s
+  control-operation deadline for health/schema metadata.
+- HTTP: body size, concurrency, per-minute rate, active request accounting.
+- STDIO: 4 MiB per newline-delimited message (`MAX_STDIO_MESSAGE_BYTES` in
+  `src/main.rs`). Exceeding it causes an `InvalidData` I/O error, process
+  shutdown, no non-protocol STDOUT, and no secret-bearing stderr.
+
+## Lifecycle and graceful shutdown
+
+- **STDIO:** rmcp `serve((LimitedLineReader(stdin), stdout))`; process waits
+  for service completion. Client closing STDIN ends the session cleanly.
+- **HTTP:** local bind uses `axum::serve(...).with_graceful_shutdown(shutdown)`;
+  TLS bind uses `axum_server::bind_rustls` with a graceful `Handle` and a
+  30-second drain timeout. `shutdown()` listens for `Ctrl-C` and, on Unix,
+  `SIGTERM`; it logs `shutdown signal received` and cancels the rmcp service
+  cancellation token.
+- **Database connections:** pool recycle method is
+  `RecyclingMethod::Custom("RESET search_path")`, which both resets
+  session-scoped schema fallback state and verifies connection health before
+  reuse. Connections are detached/discarded after failed resets, read
+  timeouts, health timeouts, or failed/uncertain writes.
+
+## Operator diagnostics
+
+- `plomid-mcp validate` checks configuration incl. TLS file presence and auth
+  entries without connecting.
+- `plomid-mcp doctor` performs a bounded live health check and exits non-zero
+  when the database is unavailable; JSON output includes status and server
+  version.
+- `/readyz` distinguishes process liveness from database availability.
+- `/metrics` shows aggregate request/error/auth/duration counters without
+  query text or customer data.
+- `scripts/validate_package.py` validates release archives and smoke tests.
+- `scripts/upgrade_rollback_qualification.py` validates upgrade/rollback
+  preservation with two release archives.
+
+See the public operations runbook in `mcp-docs/operations/runbooks.mdx` for
+symptom-driven steps and escalation guidance.

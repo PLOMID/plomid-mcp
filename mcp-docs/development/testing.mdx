@@ -1,0 +1,108 @@
+---
+title: "Testing and verification"
+description: "Test layout, unit/integration/transport checks, live qualification, packaging validation, and evidence rules."
+---
+
+# Testing and verification
+
+## Test layout
+
+All Rust tests live in dedicated `tests/` folders next to the module they
+cover. Production source files contain no inline test bodies; they only declare
+the test module path under `#[cfg(test)]`. See
+[Development overview](/development/overview) for the current path map.
+
+Current workspace coverage includes:
+
+- SQL policy and lexer tests: statement classification, comments/quotes,
+  escape-string and dollar-quote boundary defenses, data-modifying CTE,
+  `SELECT INTO`, lock clauses, schema relation/function policy, parameter and
+  NUL limits, controlled-write DML classification.
+- Database adapter tests: compatibility parameter substitution boundaries,
+  literal/identifier quoting, simple value parsing, table-function transaction
+  error classification; live tests are opt-in and ignored by default.
+- MCP tests: redacted backend and uncertain-write errors, identifier
+  validation, schema filtering/enforcement, query result envelopes, server
+  info/instructions, idempotency reservation/expiry.
+- Security tests: required token policy, digest authentication, malformed
+  headers, constant-time digest comparison, redacted debug output, task-local
+  scope authorization.
+- Transport tests: guarded metrics accounting, MCP path matching, limited
+  STDIO framing/rejection, in-process HTTP server probes, headers, auth
+  status codes, metrics, non-loopback TLS rejection.
+- Configuration/startup tests: validation bounds, unknown TOML keys, CLI
+  precedence, TLS/non-loopback rules, secret URL redaction, capability
+  advertisement, ready panel rendering.
+
+## Local verification gate
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --workspace --release --locked
+python3 scripts/validate_docs.py
+python3 scripts/mcp_stdio_smoke.py target/release/plomid-mcp
+python3 scripts/mcp_http_smoke.py target/release/plomid-mcp
+python3 scripts/mcp_capability_conformance.py target/release/plomid-mcp
+```
+
+The smoke and capability scripts exercise the actual compiled binary,
+including MCP initialization/version negotiation, tool and prompt discovery,
+safe/invalid/unknown-tool calls, STDIO framing limits and stdout purity, HTTP
+probes/body limits/metrics/auth failures/shutdown, and log redaction.
+
+## Live PLOMID qualification
+
+Live tests are opt-in and must target an authorized disposable endpoint, never
+production data:
+
+```bash
+export PLOMID_TEST_DATABASE_URL='postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE'
+export PLOMID_MCP_SMOKE_DATABASE_URL="$PLOMID_TEST_DATABASE_URL"
+cargo test -p plomid-mcp-core -- --ignored --nocapture
+```
+
+Optional TLS verification needs `PLOMID_TEST_TLS_DATABASE_URL` and a trusted
+CA through `SSL_CERT_FILE`. The live suite covers health, parameterized query,
+empty-result columns, truncation, invalid SQL, and table-function fallback
+with and without schema allowlists.
+
+For endpoint harness checks, start the HTTP server against the live endpoint
+and run:
+
+```bash
+python3 scripts/live_plomid_qualification.py \
+  --url http://127.0.0.1:8080 \
+  --workers 8
+```
+
+This checks status connectivity, parameterized queries, invalid SQL,
+concurrency, timeouts/recovery, mid-flight disconnects, and bounded
+connectivity failures. Add `--token` and `--limited-token` for authenticated
+deployments.
+
+## Documentation validation
+
+`python3 scripts/validate_docs.py` parses both Mintlify projects, validates
+navigation targets and required pages, and checks internal page links. Run it
+after any docs change.
+
+## Packaging validation
+
+When a release archive exists with its adjacent SHA-256 file:
+
+```bash
+python3 scripts/validate_package.py dist/<archive>
+```
+
+`validate_package.py` verifies checksum, safe archive members, executable
+version, bundled docs/license/SBOM/example config, config validation, STDIO
+smoke, and (unless `--stdio-only`) capability conformance.
+
+## Evidence rules
+
+- Compilation is not runtime support; mock adapters are not live PLOMID
+  qualification; STDIO tests do not prove HTTP behavior.
+- Record exact commands, exit codes, and pass/fail/ignored counts.
+- Report skipped or unrun checks as limitations, not passes.

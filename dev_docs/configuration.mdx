@@ -1,0 +1,123 @@
+---
+title: "Configuration internals"
+description: "Precedence, TOML parsing, validation invariants, secret handling, and capability computation."
+---
+
+# Configuration internals
+
+Implementation: `crates/plomid-mcp-core/src/config.rs` and
+`crates/plomid-mcp-core/src/cli.rs`.
+
+## Precedence
+
+`Config::from_cli` resolves values in this order:
+
+1. CLI flags
+2. Environment variables (mapped by clap `env = ...`)
+3. TOML file selected by `--config` / `PLOMID_MCP_CONFIG`
+4. Built-in defaults
+
+`FileConfig` and the `auth` structures use `#[serde(deny_unknown_fields)]`, so
+typos and unsupported keys fail startup rather than being silently ignored.
+`Config::from_cli` always calls `Config::validate()` before returning.
+
+## Field mapping and validation
+
+| TOML key | CLI / environment | Default | Validation |
+|---|---|---|---|
+| `database_url` | `--database-url` / `PLOMID_DATABASE_URL` | unset | `postgres://` or `postgresql://`, must include host; required in read-only mode |
+| `mode` | `--mode` / `PLOMID_MCP_MODE` | `read-only` | `read-only` or `controlled-write` |
+| `log_level` | `--log-level` / `RUST_LOG` | `info` | tracing filter; combined with `rmcp=off` |
+| `bind` | `--bind` / `PLOMID_MCP_BIND` | `127.0.0.1:8080` | valid socket address; non-loopback requires TLS |
+| `allowed_hosts` | `--allowed-hosts` / `PLOMID_MCP_ALLOWED_HOSTS` | `localhost`, `127.0.0.1`, `::1` | non-empty list; no empty/whitespace-only entries |
+| `allowed_origins` | `--allowed-origins` / `PLOMID_MCP_ALLOWED_ORIGINS` | loopback HTTP origins | no empty entries; may be empty |
+| `max_request_body_bytes` | `--max-request-body-bytes` / `PLOMID_MCP_MAX_BODY_BYTES` | 4 MiB | 1 byte–64 MiB |
+| `max_rows` | `--max-rows` / `PLOMID_MCP_MAX_ROWS` | 1,000 | 1–100,000; SQL tool still clamps calls to 1–10,000 |
+| `max_result_bytes` | `--max-result-bytes` / `PLOMID_MCP_MAX_RESULT_BYTES` | 8 MiB | 1 byte–256 MiB |
+| `pool_size` | `--pool-size` / `PLOMID_MCP_POOL_SIZE` | 16 | 1–256 |
+| `max_concurrent_queries` | `--max-concurrent-queries` / `PLOMID_MCP_MAX_CONCURRENT_QUERIES` | 16 | 1–256 |
+| `http_concurrency` | `--http-concurrency` / `PLOMID_MCP_HTTP_CONCURRENCY` | 64 | 1–4,096 |
+| `rate_limit_per_minute` | `--rate-limit-per-minute` / `PLOMID_MCP_RATE_LIMIT_PER_MINUTE` | 600 | 1–1,000,000 per principal per 60s window |
+| `write_enabled` | `--write-enabled` / `PLOMID_MCP_WRITE_ENABLED` | `false` | requires controlled-write mode and approval digest |
+| `write_approval_token_sha256` | `--write-approval-token-sha256` / `PLOMID_MCP_WRITE_APPROVAL_TOKEN_SHA256` | unset | 64 hex characters |
+| `write_approval_ttl_secs` | `--write-approval-ttl-secs` / `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` | 300 | 1–2,592,000 seconds |
+| `tls_cert`, `tls_key` | `--tls-cert`, `--tls-key` / `PLOMID_MCP_TLS_CERT`, `PLOMID_MCP_TLS_KEY` | unset | both or neither; must exist as regular readable files; non-loopback requires both |
+
+`auth` is TOML-only and has no CLI/environment mapping:
+
+```toml
+[auth]
+required = true
+
+[[auth.tokens]]
+token_sha256 = "<64 hex SHA-256 digest>"
+subject = "service-reader"
+tenant = "tenant-a"
+scopes = ["mcp:read", "sql:read", "schema:read"]
+schemas = ["public"]
+```
+
+Auth validation rules live in `plomid_security::AuthPolicy::from_file`:
+
+- Required policy with no tokens fails.
+- Digests must be 64 hexadecimal characters; duplicates fail.
+- Subject must be non-empty after trim.
+- Scopes and schemas must not contain empty entries.
+- Unknown fields are rejected by serde.
+- Required defaults to `!bind.ip().is_loopback()`; explicitly setting
+  `required = false` on a remote bind is possible in TOML but still leaves TLS
+  mandatory and should only be used inside a separately authenticated network
+  boundary.
+
+## Secret handling
+
+- `database_url` is stored as `SecretUrl`. Its `Debug` implementation replaces
+  a present password with `REDACTED`.
+- Connection construction errors are contextualized without including the URL.
+- `AuthPolicy` has a manual `Debug` that reports only the number of credential
+  entries; token digests and subjects are not printed.
+- `Config` is never logged wholesale.
+- Logs explicitly disable the `rmcp` target because it can log client-supplied
+  peer details.
+
+## Startup logging
+
+`Config::init_logging`:
+
+- Builds an `EnvFilter` from `<log_level>,rmcp=off`.
+- Writes diagnostics to STDERR only.
+- Uses compact pretty output with ANSI colors when STDERR is a terminal and
+  `NO_COLOR` is not set.
+- Switches to structured JSON without ANSI when STDERR is redirected (service
+  managers, containers, pipes).
+
+## Capabilities computation
+
+`Config::capabilities()` produces the response for `plomid.capabilities`:
+
+- Tool catalog is static for the server implementation; `plomid.sql.execute`
+  is appended only when `mode == ControlledWrite && write_enabled`.
+- Limits report SQL policy constants plus `max_rows`, `max_result_bytes`, and
+  `max_concurrent_queries`.
+- Feature domains document implemented PLOMID read integration areas with an
+  `IMPLEMENTED_READ_ONLY_INTEGRATION_VALIDATED` status marker.
+- Prompts list `plomid.safe-query-workflow`.
+
+Keep this list synchronized with the actual tool router and the MCP contract
+scripts when tools change.
+
+## CLI diagnostics
+
+| Command | Behavior |
+|---|---|
+| `validate` | Prints `configuration is valid` to STDERR after full validation. |
+| `capabilities` | Prints static capability JSON to STDOUT. |
+| `doctor` | Builds the server/database adapter, checks live health, prints JSON with `configuration`, `database_status`, and `server_version`, and exits non-zero if the database is unavailable. |
+
+## Configuration tests
+
+Tests live in `crates/plomid-mcp-core/src/tests/config.rs` and cover:
+required database URL, URL scheme and password redaction, bounds,
+allowed-host/origin entries, TTL limits, TLS pair/non-loopback validation,
+unknown TOML fields, CLI-over-file precedence, capability gating, and
+controlled-write advertisement.

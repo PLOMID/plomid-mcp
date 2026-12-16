@@ -1,0 +1,230 @@
+---
+title: "Using PLOMID-MCP"
+description: "End-to-end MCP lifecycle, discovery, query, schema, prompt, and controlled-write workflows."
+---
+
+# Using PLOMID-MCP
+
+This guide walks a standard MCP client through initialization, capability
+discovery, read-only workflows, and the separately gated controlled-write
+workflow. PLOMID-MCP works with any client that implements MCP initialization,
+version negotiation, `tools/list`, `tools/call`, `prompts/list`, and
+`prompts/get`. No vendor-specific runtime branch is required.
+
+## 1. Start a transport
+
+### STDIO
+
+Launch the server as a child process with a protected environment or private
+TOML file:
+
+```json
+{
+  "command": "/absolute/path/to/plomid-mcp",
+  "args": ["--config", "/private/path/plomid-mcp.toml", "stdio"],
+  "env": {
+    "PLOMID_DATABASE_URL": "postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE"
+  }
+}
+```
+
+STDOUT is reserved for newline-delimited MCP JSON-RPC frames. Diagnostics are
+written to STDERR; do not wrap the binary in a shell banner or redirect STDERR
+into STDOUT.
+
+### Streamable HTTP
+
+For loopback development:
+
+```bash
+PLOMID_DATABASE_URL='postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE' \
+  plomid-mcp http --bind 127.0.0.1:8080
+```
+
+Connect to `http://127.0.0.1:8080/mcp`. Non-loopback binds require a TLS
+certificate/key pair and configured bearer token digests. See
+[Streamable HTTP](/integration/http) and [Authentication](/integration/authentication).
+
+## 2. Initialize and discover
+
+Send the standard MCP `initialize` request using a supported protocol revision
+(`2025-11-25` for the initialize lifecycle, or `2026-07-28` for the modern
+stateless lifecycle), followed by `notifications/initialized` for the
+initialize lifecycle:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example-client","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+```
+
+The server advertises the `tools` and `prompts` capabilities. Always inspect
+`tools/list` at runtime rather than hard-coding the catalog: tools can be
+removed by operating mode and write policy, and future releases may add
+tools within the documented contract.
+
+## 3. Check server and database state
+
+`plomid.status` reports mode and current connectivity without exposing secrets:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"plomid.status","arguments":{}}}
+```
+
+Successful tool results include JSON text content and structured JSON output.
+The status `database_status` field is one of `connected`,
+`configured-but-not-connected`, or `not-configured`. The `ok` field indicates
+that the status call itself succeeded; use `database_status` for connectivity.
+
+`plomid.capabilities` returns the effective mode, advertised tools, prompts,
+limits, and feature-domain descriptions:
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"plomid.capabilities","arguments":{}}}
+```
+
+## 4. Inspect schema metadata
+
+Use the metadata tools to discover visible objects before writing queries:
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"plomid.schema.list_schemas","arguments":{}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"plomid.schema.list_tables","arguments":{"schema":"public"}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"plomid.schema.describe_table","arguments":{"schema":"public","table":"events"}}}
+```
+
+`describe_table` returns columns, keys, and indexes. Database grants and
+database visibility remain authoritative. For authenticated HTTP requests, the
+identity's configured schema allowlist is applied in addition to database
+permissions; identifiers are bounded and validated before dispatch.
+
+## 5. Run bounded read-only SQL
+
+Pass every value as a string in `parameters` and reference it with `$1`, `$2`,
+and so on:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "tools/call",
+  "params": {
+    "name": "plomid.sql.query",
+    "arguments": {
+      "sql": "SELECT id, payload FROM events WHERE tenant_id = $1 ORDER BY id LIMIT 20",
+      "parameters": ["tenant-a"],
+      "row_limit": 20,
+      "timeout_ms": 5000
+    }
+  }
+}
+```
+
+A successful query envelope contains:
+
+```json
+{
+  "schema_version": "1",
+  "data": {
+    "columns": ["id", "payload"],
+    "rows": [["...", "..."]],
+    "truncated": false,
+    "warnings": []
+  },
+  "meta": {
+    "request_id": "plomid-8",
+    "elapsed_ms": 4,
+    "truncated": false,
+    "warnings": [],
+    "retryable": false
+  }
+}
+```
+
+Limits and behavior:
+
+- SQL is limited to one read-only statement and 256 KiB.
+- At most 64 parameters of 64 KiB each are accepted.
+- `row_limit` is clamped to 1–10,000 and then capped by the server-wide
+  `max_rows` setting (default 1,000).
+- `timeout_ms` is clamped to 1–120,000 and enforced by the server adapter.
+- Encoded results are bounded by `max_result_bytes`; `truncated` is set when
+  either the row or byte bound stops the result. Warnings in `data` may include
+  compatibility-mode parameter substitution.
+- Empty results preserve `columns` and return `rows: []`.
+
+Use `plomid.sql.explain` with an `EXPLAIN` statement to inspect a plan; it
+accepts the same input shape and limits. `EXPLAIN ANALYZE` can execute its
+inner statement, so only run it against statements that are safe to execute.
+
+## 6. Retrieve the safe-workflow prompt
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"prompts/list","params":{}}
+{"jsonrpc":"2.0","id":10,"method":"prompts/get","params":{"name":"plomid.safe-query-workflow"}}
+```
+
+The prompt returns guidance text only. It does not execute SQL or access the
+database, and prompts are not an authorization mechanism.
+
+## 7. Controlled writes (explicitly configured servers only)
+
+`plomid.sql.execute` is absent from `tools/list` unless all of the following
+are configured:
+
+```toml
+mode = "controlled-write"
+write_enabled = true
+write_approval_token_sha256 = "<64-character SHA-256 digest of a separate approval token>"
+```
+
+For authenticated HTTP, the bearer identity additionally needs the `sql:write`
+scope. The caller sends one permitted DML statement (`INSERT`, `UPDATE`,
+`DELETE`, or `MERGE`), optional parameters, a raw `approval_token` from a
+secret store, and an `idempotency_key` of 16–256 characters:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "tools/call",
+  "params": {
+    "name": "plomid.sql.execute",
+    "arguments": {
+      "sql": "UPDATE write_probe SET note = $1 WHERE probe_id = $2",
+      "parameters": ["approved value", "probe-row-01"],
+      "timeout_ms": 5000,
+      "approval_token": "INJECT_FROM_SECRET_STORE",
+      "idempotency_key": "change-ticket-2026-000041"
+    }
+  }
+}
+```
+
+Administrative statements, transaction statements, multi-statement SQL, and
+`COPY`/`TRUNCATE` are rejected. A successful response reports `affected_rows`
+and `committed: true`. If the server returns `WRITE_OUTCOME_UNCERTAIN`, the
+commit status is unknown: inspect application state with a safe read before
+retrying with a new idempotency key. Never blindly retry a timed-out write.
+The idempotency reservation is in-process and expires after
+`write_approval_ttl_secs`.
+
+## 8. Handle errors
+
+- Invalid arguments, unsupported statements, schema-policy violations, and
+  limit errors return MCP invalid-params errors.
+- Authentication failures on HTTP return `401` or `403` before reaching a tool.
+- Request bodies over the limit return `413`; malformed JSON returns a `4xx`
+  response.
+- Database failures return a stable, redacted `BACKEND_UNAVAILABLE` error.
+  Raw backend messages, SQL text, credentials, and rows are not returned in
+  error payloads.
+- Rate or concurrency limits return `429`.
+
+See [Error model](/tools/errors) for retry guidance and status codes.

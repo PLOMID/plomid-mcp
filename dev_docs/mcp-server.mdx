@@ -1,0 +1,167 @@
+---
+title: "MCP server internals"
+description: "McpServer composition, rmcp routing, prompt, tool handlers, response envelopes, error mapping, and idempotency."
+---
+
+# MCP server internals
+
+Implementation files:
+
+- `crates/plomid-mcp-core/src/mcp/mod.rs`
+- `crates/plomid-mcp-core/src/mcp/tools.rs`
+- `crates/plomid-mcp-core/src/mcp/contracts.rs`
+
+## McpServer composition
+
+```rust
+#[derive(Clone)]
+pub struct McpServer {
+    pub(crate) config: SharedConfig,                    // Arc<Config>
+    pub(crate) database: Arc<dyn PlomidDatabase>,       // injected backend
+    pub(crate) write_idempotency: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
+}
+```
+
+Construction:
+
+- `McpServer::new(config)` selects `PlomidSqlDatabase` when
+  `database_url` is present, otherwise `UnconfiguredDatabase`, then calls
+  `with_database`.
+- `McpServer::with_database(config, database)` builds the rmcp tool router and
+  removes `plomid.sql.execute` with `disable_route` unless both
+  `mode == ControlledWrite` and `write_enabled` are true. The database trait
+  allows mock/injected backends and tests.
+- `McpServer::database_health` delegates to backend health.
+
+## Protocol surface
+
+`#[prompt_handler(router = self.prompt_router)]` and
+`#[tool_handler(router = self.tool_router)]` implement `rmcp::ServerHandler`
+for `McpServer.` `get_info` returns:
+
+- server info name `plomid-mcp` and `CARGO_PKG_VERSION` (from the core crate),
+- capabilities for tools and prompts,
+- workflow instructions directing clients to call `plomid.capabilities` first,
+  use bounded read-only SQL/EXPLAIN, and never attempt mutations unless an
+  explicitly authorized write tool is advertised.
+
+The sole prompt is `plomid.safe-query-workflow` (no arguments). It returns a
+user-role text message about safe read-only workflow; retrieving it does not
+access the database and is not authorization.
+
+## Tool routing and handlers
+
+Tool methods are defined with `#[tool_router(vis = "pub")]` and `#[tool(...)]`.
+Discovery schemas come from `schemars::JsonSchema` request structs; unknown
+fields are denied with `#[schemars(deny_unknown_fields)]`.
+
+| Handler | Scope | Behavior |
+|---|---|---|
+| `status` | `mcp:read` | Calls backend health and maps `(database_url present, connected)` to `not-configured` / `connected` / `configured-but-not-connected`; emits warning when not connected. |
+| `capabilities` | `mcp:read` | Returns `Config::capabilities()` static catalog and limits. |
+| `sql_query` | `sql:read` | `validate_read_only`, identity schema scope, clamps `row_limit` to `config.max_rows`, then `execute_query`. |
+| `sql_explain` | `sql:read` | `validate_explain` (requires `EXPLAIN`), identity schema scope, clamps row limit, then `execute_query`. |
+| `list_databases` | `schema:read` | Delegates to backend. |
+| `list_schemas` | `schema:read` | Delegates then filters through identity schema allowlist. |
+| `list_tables` | `schema:read` | Defaults schema to `public`, validates identifier, enforces schema access, delegates. |
+| `describe_table` | `schema:read` | Validates schema/table identifiers, enforces schema access, delegates. |
+| `sql_execute` | `sql:write` | Gated controlled-write flow (below). |
+
+`invalid(error)` maps to `rmcp::ErrorData::invalid_params`; `structured(value)`
+serializes JSON and builds `CallToolResult::structured`, which gives text JSON
+content and structured content (`schema_version: "1"` envelopes).
+
+## Query result envelope
+
+`McpServer::execute_query`:
+
+1. Starts an `Instant` timer.
+2. Calls `database.query(request)` and maps errors through `backend`.
+3. Builds:
+
+```json
+{
+  "schema_version": "1",
+  "data": {
+    "columns": [],
+    "rows": [],
+    "truncated": false,
+    "warnings": []
+  },
+  "meta": {
+    "request_id": "plomid-<atomic sequence>",
+    "elapsed_ms": 0,
+    "truncated": false,
+    "warnings": [],
+    "retryable": false
+  }
+}
+```
+
+When `data.truncated` is true, an additional warning “result was bounded by
+configured row or byte limits” is prepended to `meta.warnings`; backend
+warnings (e.g., compatibility parameter substitution) follow.
+`REQUEST_SEQUENCE` is a process-global `AtomicU64` starting at 1.
+
+## Error mapping
+
+`backend(error)`:
+
+- Lowercases `error.to_string()` and checks for `outcome may be uncertain`.
+  Matching errors log class `write_outcome_uncertain` and return
+  `WRITE_OUTCOME_UNCERTAIN: commit status is unknown; verify database state
+  before retrying`.
+- All other backend errors log class `backend_operation_failed` and return
+  `BACKEND_UNAVAILABLE: database operation failed`.
+- Neither message includes backend-supplied details.
+
+Client input errors from validators/schema policy use invalid-params errors and
+do not touch the database. Tests for both categories live in
+`src/mcp/tests/tools.rs`.
+
+## Controlled-write flow
+
+`sql_execute` performs, in order:
+
+1. `AuthPolicy::authorize("sql:write")` → invalid params on failure.
+2. Re-check mode + `write_enabled`.
+3. Require configured `write_approval_token_sha256`; verify raw
+   `request.approval_token` with `AuthPolicy::verify_token_digest`
+   (constant-time after normalization).
+4. `validate_write`: one statement, DML only (`INSERT`/`UPDATE`/`DELETE`/
+   `MERGE`), size/parameter/NUL checks, non-empty approval token,
+   idempotency key 16–256 characters.
+5. Identity schema scope check.
+6. `claim_write(idempotency_key, Duration::from_secs(write_approval_ttl_secs))`:
+   lock map, prune expired keys, reject existing key, insert now+TTL.
+7. `database.execute(ExecuteRequest)`; backend errors mapped by `backend`
+   (including uncertain writes).
+8. Return `ExecuteResponse { schema_version: "1", committed, data }`, where
+   successful adapter execution sets `committed: true` and `affected_rows`.
+
+The idempotency claim happens before dispatch, so a definite pre-dispatch
+failure still consumes the key until TTL; this is intentional to avoid
+retrying ambiguous writes, and is documented as a client-visible constraint.
+
+## Identity and schema helpers
+
+- `filter_schemas`: if a task-local identity exists and has a non-empty
+  `schemas` allowlist, keep only schemas in that list; otherwise return all.
+- `enforce_schema_access`: unauthenticated or empty allowlist allows; otherwise
+  requires exact schema membership.
+- `validate_identifier`: non-empty, ≤ 256 bytes, no control characters;
+  identifiers are also passed as safely escaped SQL literals in adapter
+  metadata queries.
+
+## Testing hooks and files
+
+- `src/mcp/tests/tools.rs` tests backend redaction/uncertainty, identifier
+  checks, schema helpers, result envelope, and backend error mapping with a
+  `MockDatabase`.
+- `src/mcp/tests/server.rs` tests `ServerHandler` info/instructions,
+  unconfigured health, and write idempotency reservation expiry.
+- Protocol-level tool/prompt discovery and errors are exercised by
+  `scripts/mcp_stdio_smoke.py`, `scripts/mcp_http_smoke.py`, and
+  `scripts/mcp_capability_conformance.py`.

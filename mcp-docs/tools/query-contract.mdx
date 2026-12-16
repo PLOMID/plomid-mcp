@@ -3,19 +3,101 @@ title: "Read and query contract"
 description: "Safe SQL, EXPLAIN, schemas, limits, results, and errors."
 ---
 
-`plomid.sql.query` accepts one read-only statement. SQL is limited to 256 KiB;
-parameters to 64 values and 64 KiB each; the per-call row limit is clamped to
-1–10,000; and timeout is clamped to 1–120,000 ms. The configured response row
-limit is separately bounded to 1–100,000, and encoded results to 1–256 MiB.
+# Read and query contract
+
+`plomid.sql.query` accepts one read-only statement. `plomid.sql.explain`
+requires an `EXPLAIN` statement. Both accept this shape (only `sql` is
+required; unknown fields are rejected):
 
 ```json
 {"sql":"SELECT id FROM events WHERE id = $1","parameters":["42"],"row_limit":100,"timeout_ms":10000}
 ```
 
-`plomid.sql.explain` requires an `EXPLAIN` statement. Metadata tools expose only
-the documented PLOMID catalog boundary and apply schema policy. Successful
-tool output is returned in MCP text content as JSON with bounded data and
-metadata; clients should not assume the optional `structuredContent` field is
-present. Invalid SQL is an invalid-params error; authorization, timeout, and
-backend errors use safe categories without credentials, connection URLs, or
-stack traces.
+## Request limits
+
+- SQL: 256 KiB maximum; NUL bytes rejected.
+- Parameters: at most 64 values, each at most 64 KiB; values are strings and
+  are referenced with `$1`, `$2`, ...; NUL bytes rejected.
+- Row limit: call value clamped to 1–10,000, then capped by server
+  `max_rows` (default 1,000; maximum 100,000).
+- Timeout: clamped to 1–120,000 ms.
+- Encoded result: bounded by server `max_result_bytes` (default 8 MiB, maximum
+  256 MiB).
+
+## Statement policy
+
+The server uses a comment/quote-aware lexer plus PostgreSQL-dialect AST checks:
+
+- Exactly one statement is required; semicolons inside comments, strings,
+  dollar quotes, or quoted identifiers do not split statements.
+- Lexical analysis understands nested block comments, `--` comments, doubled
+  quotes, PostgreSQL `E'...'` escape strings, quoted identifiers, and valid
+  dollar-quote tags.
+- Allowed read-only families: `SELECT`, `WITH` reads, `VALUES`, `EXPLAIN`, and
+  session reads (`SHOW`, `DESCRIBE`, `USE`, `SET`).
+- Mutations (`INSERT`, `UPDATE`, `DELETE`, `MERGE`), administrative statements
+  (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `COPY`, `GRANT`, `REVOKE`, ...),
+  transaction control, data-modifying CTEs, `EXPLAIN` of mutations,
+  `SELECT ... INTO`, and row-lock clauses (`FOR UPDATE`/`FOR SHARE`) are
+  rejected.
+- PLOMID-specific plain `SELECT` syntax that cannot be parsed under the
+  generic PostgreSQL dialect (for example vector operators) remains allowed
+  for reads, with conservative lexical checks.
+- SQL that cannot be safely analyzed for `WITH`/`EXPLAIN` fails closed.
+
+Database read-only roles remain required defense in depth; server policy is not
+the only control.
+
+## Schema scope
+
+For authenticated HTTP identities with a non-empty schema allowlist:
+
+- Statically qualified relations and qualified function calls must use an
+  allowed schema; database-qualified/dynamic names and out-of-allowlist
+  schemas are rejected.
+- `search_path` is applied to the allowed schemas plus `pg_catalog` (local to
+  the read transaction, or session-scoped and reset for the PLOMID
+  table-function compatibility path).
+- Unqualified objects and indirect access remain governed by database grants
+  and search path.
+
+## Results
+
+Successful output is JSON in MCP text content and structured content
+(`schema_version: "1"`):
+
+```json
+{
+  "schema_version": "1",
+  "data": {
+    "columns": ["answer"],
+    "rows": [["42"]],
+    "truncated": false,
+    "warnings": []
+  },
+  "meta": {
+    "request_id": "plomid-1",
+    "elapsed_ms": 1,
+    "truncated": false,
+    "warnings": [],
+    "retryable": false
+  }
+}
+```
+
+- `truncated` is set when the row or encoded-byte bound stops the result; a
+  warning is added to `meta.warnings`.
+- Empty results preserve `columns` and return `rows: []`.
+- Compatibility parameter substitution may add a warning in `data.warnings`.
+- The same payload is returned in both `structuredContent` and JSON text
+  content, so clients that do not surface structured content can parse the
+  text block.
+
+## Errors
+
+Invalid SQL, schema-policy violations, and limit/validation errors are MCP
+invalid-params errors. Authorization failures are invalid-params/tool
+authorization errors (or HTTP 401/403 when auth middleware rejects first).
+Backend failures are mapped to stable, redacted errors without credentials,
+connection URLs, SQL parameters, rows, or raw backend messages. See
+[Error model and retries](/tools/errors).

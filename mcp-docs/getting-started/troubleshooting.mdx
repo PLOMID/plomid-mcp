@@ -1,7 +1,9 @@
 ---
 title: "First connection troubleshooting"
-description: "Resolve common installation and initialization failures."
+description: "Resolve common installation, initialization, auth, database, and policy failures."
 ---
+
+# First connection troubleshooting
 
 | Symptom | Check |
 |---|---|
@@ -9,7 +11,20 @@ description: "Resolve common installation and initialization failures."
 | Invalid JSON | Separate STDOUT and STDERR; diagnostics must not be parsed as MCP |
 | Initialization error | Check the client's protocol revision and client info |
 | No database tools | Validate `PLOMID_DATABASE_URL` and inspect `plomid.status` |
-| HTTP 401/403 | Check bearer digest, scopes, Host, and Origin policy |
-| `/readyz` is unavailable | Verify PLOMID reachability and credentials |
+| `validate` fails | Check unknown TOML keys, value bounds, TTL range, auth entries, TLS file paths, and non-loopback TLS requirement |
+| `doctor` exits non-zero | Database unreachable or unhealthy; inspect JSON `database_status` and server version |
+| HTTP 401 | Supply an Authorization `Bearer <token>` header when auth is required |
+| HTTP 403 | Check bearer digest, Host/Origin allowlists, and scopes |
+| HTTP 413 | Request body exceeds `max_request_body_bytes` (default 4 MiB) |
+| HTTP 429 | Per-subject rate limit or HTTP concurrency limit exceeded; back off |
+| HTTP 404 on similar path | Use exactly `/mcp` (or `/mcp/*`); `/mcp-invalid` is not an MCP route |
+| `BACKEND_UNAVAILABLE` | Backend error details are intentionally redacted; check `/readyz`, server logs, PLOMID health/grants |
+| `WRITE_OUTCOME_UNCERTAIN` | Commit status unknown after write timeout/disconnect; verify application state with a safe read before retrying with a new idempotency key |
+| SQL policy rejection | Check read-only mode, statement class (one statement; mutations/DDL/transactions/`SELECT INTO`/locks rejected), parameter/NUL limits, schema allowlist |
+| STDIO framing or protocol corruption | Keep STDOUT protocol-only; do not add shell banners or redirect STDERR into STDOUT; check the 4 MiB frame limit |
+| `/readyz` unavailable | Verify PLOMID reachability, credentials, and database health; process `/healthz` may still be 200 |
 
-Never enable unrestricted SQL, disable TLS, or log credentials while debugging.
+Never enable unrestricted SQL, disable TLS/certificate verification, or log
+credentials while debugging. See [Using PLOMID-MCP](/getting-started/usage),
+[Error model and retries](/tools/errors), and the
+[Runbooks](/operations/runbooks) for deeper diagnosis.

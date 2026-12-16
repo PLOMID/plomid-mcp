@@ -21,3 +21,7 @@ pub use adapter::{
 };
 pub use plomid::PlomidSqlDatabase;
 pub use unconfigured::UnconfiguredDatabase;
+
+#[cfg(test)]
+#[path = "tests/live.rs"]
+mod live_tests;

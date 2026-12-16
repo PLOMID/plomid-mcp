@@ -1,0 +1,167 @@
+---
+title: "SQL policy and lexer internals"
+description: "Scanner states, statement splitting, classification, read AST checks, schema policy, limits, substitution, and write validation."
+---
+
+# SQL policy and lexer internals
+
+Implementation files:
+
+- `crates/plomid-mcp-core/src/sql/contracts.rs`
+- `crates/plomid-mcp-core/src/sql/lexer.rs`
+- `crates/plomid-mcp-core/src/sql/policy.rs`
+- `crates/plomid-mcp-core/src/sql/mod.rs`
+
+## Lexer (`sql/lexer.rs`)
+
+The scanner is shared between statement splitting, keyword extraction, and
+compatibility parameter substitution. It models these states/elements:
+
+- **Line comments:** `--` through `\n`.
+- **Nested block comments:** `/* ... */` with nesting depth.
+- **Single-quoted strings:** doubled `''` escapes. When the quote is directly
+  preceded by `E`/`e` at an identifier boundary, it is a PostgreSQL escape
+  string: backslash escapes the next character (including quotes/backslashes).
+- **Double-quoted identifiers:** doubled `""` escapes; backslashes are
+  ordinary.
+- **Dollar quotes:** `$tag$...$tag$` with empty tag or a tag whose first
+  character is ASCII letter/underscore and remaining characters are ASCII
+  alphanumeric/underscore. Tags starting with a digit (e.g., `$1$`) are not
+  quote openers, preventing parameter/dollar-tag confusion.
+- **Statement boundaries:** semicolons outside comments/quotes/literals split
+  statements. Unterminated quotes/comments fail with an error.
+- **Keyword extraction (`lexical_words`):** skips comments, all quote/literal
+  forms, and quoted identifiers, returning uppercase word tokens. This is why
+  leading comments work and `/* SELECT */ DROP ...` classifies as `DROP`.
+
+Lexer regression tests in `src/sql/tests/policy.rs` and `lexer.rs` cover
+escaped/doubled literals, dollar quotes, nested comments, unterminated input,
+`E'\''` statement smuggling, and `$1$` tag handling.
+
+## Compatibility parameter substitution
+
+`sql::substitute_parameters` is crate-visible and used by the database adapter
+when the endpoint requires SQL literal substitution. Steps:
+
+1. Reject NUL bytes in SQL and parameter values.
+2. Scan with the same quote/comment/identifier/dollar-quote awareness, copying
+   input to output.
+3. Outside protected regions, recognize `$` followed by digits:
+   - parse number; reject `$0` and overflow;
+   - reject numbers greater than `parameters.len()`;
+   - mark parameter used;
+   - render single-quoted literal with `'` doubled (`''`).
+4. Reject unterminated quotes/comments and any supplied parameter never used.
+5. Return rewritten SQL. Adapter simple-query results add a warning explaining
+   compatibility substitution when parameters were supplied.
+
+Failure cases tested in `src/sql/tests/lexer.rs` and
+`src/database/tests/plomid.rs`: placeholders in `'...'`, `$$...$$`, quoted
+identifiers, comments, or `E'...'` are untouched; `$0`, missing, unused, NUL,
+and unterminated input rejected.
+
+## Request contracts and limits
+
+`sql/contracts.rs` constants:
+
+| Constant | Value |
+|---|---|
+| `MAX_SQL_BYTES` | 256 KiB |
+| `MAX_PARAMETERS` | 64 |
+| `MAX_PARAMETER_BYTES` | 64 KiB |
+| `DEFAULT_ROW_LIMIT` / `MAX_ROW_LIMIT` | 100 / 10,000 |
+| `DEFAULT_TIMEOUT_MS` / `MAX_TIMEOUT_MS` | 10,000 / 120,000 |
+
+Validation clamps row limit/timeout to [1, max]; server-wide `max_rows` and
+`max_result_bytes` apply later in the tool/adapter.
+
+## Read-only validation flow
+
+1. Size/NUL/empty/parameter count/parameter byte/NUL checks.
+2. `split_statements` must yield exactly one statement.
+3. `lexical_words` extracts first significant keyword.
+4. `classify_statement`:
+
+| First keyword | Class | Read-only |
+|---|---|---|
+| `SELECT`, `WITH`, `VALUES` | Read | allowed with AST safety check |
+| `EXPLAIN` | Explain | allowed with AST safety check |
+| `SHOW`, `DESCRIBE`, `USE`, `SET` | SessionRead | allowed |
+| `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE` | Transaction | rejected |
+| `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Mutation | rejected |
+| `CREATE`, `ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE`, `TRUNCATE`, `COPY` | Administrative | rejected |
+| anything else | Unknown | rejected |
+
+5. For Read/Explain, `contains_data_modifying_sql`:
+
+   - Parse with `sqlparser::PostgreSqlDialect`.
+   - `ReadSafetyChecker`:
+     - allow only `Statement::Query`, `Statement::Explain`, and
+       `Statement::ExplainTable`; any other statement node marks forbidden
+       (catches nested DML/DDL that the visitor encounters);
+     - reject `Select.into.is_some()` (`SELECT INTO`);
+     - reject non-empty `Query.locks` (`FOR UPDATE`/`FOR SHARE` locks).
+   - If parsing fails for `WITH` or `EXPLAIN`, fail closed with
+     `read-only SQL could not be safely analyzed`.
+   - If parsing fails for plain `SELECT`/`VALUES` (PLOMID-specific syntax such
+     as vector distance operators), continue allowing it but reject if lexical
+     words contain `INTO`.
+6. Return `ValidatedSql` with trimmed SQL, params, clamped row/timeout, class.
+
+## Schema scope (`validate_schema_scope`)
+
+Empty `allowed_schemas` means no application restriction; database role and
+normal search path apply.
+
+When non-empty:
+
+- Parse SQL; parse failure fails closed.
+- Require exactly one statement.
+- Visitor checks both relations (`pre_visit_relation`) and function calls
+  (`pre_visit_expr` for `Expr::Function`):
+  - reject object names containing dynamic `ObjectNamePart::Function`;
+  - allow one-part unqualified names;
+  - reject names with more than two parts (database-qualified);
+  - for two-part names, allow only if the first identifier is in the allowlist;
+  - unquoted schema identifiers compare lowercased; quoted identifiers compare
+    exactly (preserving case/spaces).
+- The database role remains the boundary for unqualified functions, views, and
+  server-side features.
+
+## Controlled-write validation
+
+`validate_write` enforces:
+
+- SQL byte limit (256 KiB), SQL/parameter NUL rejection, parameter count/byte
+  limits.
+- Non-empty `approval_token` after trim (actual digest check occurs in MCP
+  tool).
+- `idempotency_key` length 16–256 bytes.
+- Exactly one statement via lexer splitter.
+- First significant keyword must classify as Mutation: only `INSERT`,
+  `UPDATE`, `DELETE`, `MERGE`. `COPY`, `TRUNCATE`, DDL, transaction, SELECT,
+  and `WITH` (classifies Read) are rejected.
+- Returns trimmed SQL, params, clamped timeout, idempotency key, approval
+  token.
+
+No schema scope is applied inside `validate_write`; MCP `sql_execute` calls
+`validate_schema_scope` separately before dispatch.
+
+## Known limitations
+
+- Keyword classification is lexical (first significant word) before AST
+  safety analysis; anything not classified read/explain/session-read is
+  rejected, so uncertain prefixes fail closed.
+- Plain `SELECT` syntax not parseable by the generic PostgreSQL dialect relies
+  on lexical fallback and read-only transaction protections; schema scope
+  remains fail-closed for those inputs.
+- Compatibility literal substitution assumes standard-conforming string
+  escaping; protocol placeholders are preferred when the endpoint supports
+  them.
+- Database grants remain essential defense in depth.
+
+## Test locations
+
+- `crates/plomid-mcp-core/src/sql/tests/policy.rs`
+- `crates/plomid-mcp-core/src/sql/tests/lexer.rs`
+- `crates/plomid-mcp-core/src/database/tests/plomid.rs`

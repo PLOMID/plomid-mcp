@@ -5,8 +5,11 @@ description: "Registered tool names, descriptions, schemas, scopes, results, and
 
 Clients must call `tools/list`; the catalog is mode- and policy-dependent.
 Inputs are JSON objects. All parameters not marked required are optional. The
-server returns JSON-encoded tool results as MCP text content; do not assume
-`structuredContent` is present.
+server returns every successful tool result as both MCP text content and
+`structuredContent`; clients that do not surface structured content can parse
+the JSON text content. For
+full usage flows see [Using PLOMID-MCP](/getting-started/usage); error and
+retry behavior is documented in [Error model and retries](/tools/errors).
 
 | Tool | Description | Scope | Database | Side effect |
 |---|---|---|---:|---|
@@ -62,9 +65,12 @@ rejected):
 `plomid.sql.explain` expects an `EXPLAIN` statement. Successful query results
 contain `schema_version`, `data` (`columns`, `rows`, `truncated`, `warnings`),
 and `meta` (`request_id`, `elapsed_ms`, `truncated`, `warnings`, `retryable`).
-Results are bounded by server row and encoded-size limits. SQL errors are
-returned through MCP/JSON-RPC error handling; do not blindly retry a timed-out
-mutation (writes use a separate contract).
+Results are bounded by server row and encoded-size limits. SQL policy uses a
+comment/quote/dollar-quote/E-string-aware lexer and rejects mutations,
+data-modifying CTEs, `SELECT INTO`, lock clauses, and `EXPLAIN` of mutations;
+see [Read and query contract](/tools/query-contract). SQL errors are returned
+through MCP/JSON-RPC error handling; backend failures are redacted and do not
+blindly retry a timed-out mutation (writes use a separate contract).
 
 ## Schema discovery
 
@@ -78,17 +84,20 @@ optional and nullable, defaulting to `public`. It returns table entries with
 ```
 
 It returns a table description with `schema`, `name`, `columns` (name, data
-type, nullability and ordinal), `keys`, and `indexes`. Authenticated schema
-allowlists apply in addition to database grants.
+type, nullability and ordinal), `keys`, and `indexes`. Schema/table identifiers
+are validated for emptiness, length (≤ 256 bytes), and control characters.
+Authenticated schema allowlists apply in addition to database grants.
 
 ## Controlled write
 
 `plomid.sql.execute` is removed from `tools/list` unless the server is
 configured for `controlled-write` and `write_enabled=true`. It requires a
-single validated DML statement, `sql`, `approval_token`, and an
-`idempotency_key` of 16–256 characters; it optionally accepts `parameters`
-and `timeout_ms`. Never place a real approval token in an example, log, or
-client transcript. The caller needs `sql:write`, configured approval policy,
-and database privileges. A timed-out/disconnected write may have committed;
-check the outcome safely before retrying. See the
-[write contract](/tools/write-contract).
+single validated DML statement (`INSERT`/`UPDATE`/`DELETE`/`MERGE`; `COPY`,
+`TRUNCATE`, and other administrative/transaction/multi-statement SQL are
+rejected), `sql`, `approval_token`, and an `idempotency_key` of 16–256
+characters; it optionally accepts `parameters` and `timeout_ms`. The approval
+token digest is verified in constant time. Never place a real approval token in
+an example, log, or client transcript. The caller needs `sql:write`, configured
+approval policy, and database privileges. A timed-out/disconnected write may
+have committed and maps to `WRITE_OUTCOME_UNCERTAIN`; check the outcome safely
+before retrying. See the [write contract](/tools/write-contract).

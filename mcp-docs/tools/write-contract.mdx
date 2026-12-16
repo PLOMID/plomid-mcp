@@ -1,15 +1,80 @@
 ---
 title: "Controlled-write contract"
-description: "Explicitly gated DML behavior and uncertain commit handling."
+description: "Explicitly gated DML behavior, validation, idempotency policy, and uncertain commit handling."
 ---
 
-`plomid.sql.execute` is absent from read-only `tools/list`. It is advertised
-only when `controlled-write` mode and `write_enabled` are both configured. The
-caller must also have `sql:write`, provide the configured approval token, send
-one validated DML statement, and supply a 16–256 character idempotency key.
+# Controlled-write contract
 
-Writes run through a transaction and report commit status. If a client
-disconnects or a timeout occurs after dispatch, commit status is uncertain;
-never blindly retry. Verify application state using a safe read and the
-idempotency policy. Client confirmation prompts do not replace server policy or
-database privileges.
+`plomid.sql.execute` is absent from read-only `tools/list`. It is advertised
+only when `controlled-write` mode and `write_enabled` are both configured (and
+a valid write approval token digest must be configured for validation to pass).
+
+## Requirements per call
+
+- Authenticated HTTP identity has `sql:write` scope (STDIO has no bearer
+  identity layer but still needs server configuration, approval token, and
+  database grants).
+- Server mode is `controlled-write`, `write_enabled = true`, and
+  `write_approval_token_sha256` is configured (64 hex SHA-256 digest). The
+  relevant raw approval token is supplied per call in `approval_token`; the
+  server verifies its digest in constant time.
+- One validated statement of type `INSERT`, `UPDATE`, `DELETE`, or `MERGE`
+  only. `SELECT`, `WITH`, transaction control, administrative/DDL statements,
+  `TRUNCATE`, and `COPY` are rejected.
+- SQL ≤ 256 KiB, parameters ≤ 64 values of ≤ 64 KiB each, no NUL bytes in SQL
+  or parameters.
+- `idempotency_key` 16–256 characters, reserved in-process for
+  `write_approval_ttl_secs` (default 300s; validation range 1–2,592,000s)
+  before dispatch. Reusing an active or unexpired used key is rejected without
+  executing the write.
+- Schema allowlist policy and schema scope checks apply for authenticated
+  identities.
+- The connected database role must have write privileges.
+
+## Request example
+
+```json
+{
+  "sql": "UPDATE write_probe SET note = $1 WHERE probe_id = $2",
+  "parameters": ["approved value", "probe-row-01"],
+  "timeout_ms": 5000,
+  "approval_token": "INJECT_FROM_SECRET_STORE",
+  "idempotency_key": "change-ticket-2026-000041"
+}
+```
+
+Never place a real approval token in examples, logs, tickets, or client
+transcripts. The HTTP bearer token and approval token are separate credentials
+with separate digests; do not reuse one for the other.
+
+## Response
+
+On success, structured JSON contains:
+
+```json
+{
+  "schema_version": "1",
+  "data": {"affected_rows": 1, "committed": true},
+  "committed": true
+}
+```
+
+## Uncertain outcomes
+
+Writes run through a transaction. If the write or commit times out, disconnects,
+or errors after dispatch, commit status may be unknown. The server maps this to
+a stable error:
+
+```text
+WRITE_OUTCOME_UNCERTAIN: commit status is unknown; verify database state before retrying
+```
+
+The adapter discards connections left in an unknown protocol/transaction state
+and never claims rollback when commit outcome is unknown. Never blindly retry:
+verify application state using a safe read first, then use a new idempotency
+key only if the write is absent. The idempotency reservation is in-process and
+TTL-bound, not durable across restarts.
+
+Client confirmation prompts do not replace server policy or database
+privileges. See [Error model and retries](/tools/errors) and
+[Authentication and authorization](/integration/authentication).

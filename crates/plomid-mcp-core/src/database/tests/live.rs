@@ -1,9 +1,13 @@
+//
+// © 2026 PLOMID Technologies INDIA
+//
+// Opt-in live adapter tests against an explicitly authorized disposable
+// PLOMID endpoint.
+
 use std::{env, time::Duration};
 
-use plomid_mcp::{
-    config::SecretUrl,
-    database::{PlomidDatabase, PlomidSqlDatabase, QueryRequest},
-};
+use super::{PlomidDatabase, PlomidSqlDatabase, QueryRequest};
+use crate::config::SecretUrl;
 
 fn test_database(variable: &str) -> PlomidSqlDatabase {
     let url = env::var(variable).unwrap_or_else(|_| panic!("{variable} must be set for this test"));
@@ -54,6 +58,19 @@ async fn live_plomid_read_query_parameters_limits_and_errors() {
         .expect("empty safe query");
     assert!(empty.rows.is_empty());
     assert_eq!(empty.columns, vec!["answer"]);
+
+    // PLOMID rejects table functions inside explicit transactions; the
+    // adapter retries these validated reads outside the transaction.
+    for allowed_schemas in [Vec::new(), vec!["public".to_string()]] {
+        let mut request = query("SELECT * FROM plomid_stat_counters()", Vec::new(), 4);
+        request.allowed_schemas = allowed_schemas;
+        let observability = database
+            .query(request)
+            .await
+            .expect("observability table function query");
+        assert!(!observability.columns.is_empty());
+        assert_eq!(observability.rows.len(), 1);
+    }
 
     assert!(
         database

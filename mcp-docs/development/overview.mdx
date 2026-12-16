@@ -1,0 +1,116 @@
+---
+title: "Development overview"
+description: "Build the workspace, understand the source layout, follow code and contract conventions, and propose changes safely."
+---
+
+# Development overview
+
+PLOMID-MCP is a Rust workspace: the root `plomid-mcp` binary/facade crate,
+`crates/plomid-mcp-core` (configuration, database adapter, SQL policy, MCP
+server, transports), and `crates/plomid-security` (authentication policy and
+request identity primitives).
+
+## Prerequisites
+
+- Rust 1.99.0, pinned by `rust-toolchain.toml`.
+- Python 3 for smoke, conformance, qualification, packaging, and docs
+  validation scripts.
+- Node.js 24.20.0 only for the documentation site toolchain.
+- An explicitly authorized disposable PLOMID endpoint for live tests.
+
+## Build and validate
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --workspace --release --locked
+```
+
+Focused commands:
+
+```bash
+# Validate docs sites and navigation
+python3 scripts/validate_docs.py
+
+# Run STDIO/HTTP smoke against a compiled binary
+python3 scripts/mcp_stdio_smoke.py target/debug/plomid-mcp
+python3 scripts/mcp_http_smoke.py target/debug/plomid-mcp
+
+# Rich capability-scoped MCP contract (needs matching binary)
+python3 scripts/mcp_capability_conformance.py target/debug/plomid-mcp
+```
+
+## Source layout
+
+| Path | Responsibility |
+|---|---|
+| `src/main.rs` | CLI dispatch: `stdio`, `http`, `validate`, `capabilities`, `doctor` |
+| `crates/plomid-mcp-core/src/cli.rs` | clap and environment argument definitions |
+| `crates/plomid-mcp-core/src/config.rs` | TOML/env/CLI precedence, validation, capabilities |
+| `crates/plomid-mcp-core/src/startup.rs` | interactive ready panel and log readiness |
+| `crates/plomid-mcp-core/src/mcp/` | rmcp server, prompts, tool handlers, response contracts |
+| `crates/plomid-mcp-core/src/sql/` | lexical scanner, read/write/SQL schema policy |
+| `crates/plomid-mcp-core/src/database/` | `PlomidDatabase` trait, PLOMID wire adapter, unconfigured adapter |
+| `crates/plomid-mcp-core/src/transport/` | limited STDIO reader and HTTP/HTTPS Streamable HTTP service |
+| `crates/plomid-security/src/` | bearer identity policy, scopes, task-local request identity |
+| `scripts/` | smoke, capability conformance, live qualification, packaging, docs validation |
+
+## Test placement policy
+
+Tests are never written inline inside production source files. Each module
+keeps dedicated test files in its own `tests/` folder, declared from the
+production module with a path-scoped test module declaration, for example:
+
+```text
+crates/plomid-mcp-core/src/database/mod.rs      -> #[cfg(test)] #[path = "tests/live.rs"] mod live_tests;
+crates/plomid-mcp-core/src/database/tests/live.rs
+crates/plomid-mcp-core/src/database/plomid.rs   -> #[cfg(test)] #[path = "tests/plomid.rs"] mod tests;
+crates/plomid-mcp-core/src/database/tests/plomid.rs
+crates/plomid-mcp-core/src/sql/tests/policy.rs
+crates/plomid-mcp-core/src/sql/tests/lexer.rs
+crates/plomid-mcp-core/src/mcp/tests/tools.rs
+crates/plomid-mcp-core/src/mcp/tests/server.rs
+crates/plomid-mcp-core/src/transport/tests/http.rs
+crates/plomid-mcp-core/src/transport/tests/limited_stdio.rs
+crates/plomid-mcp-core/src/tests/config.rs
+crates/plomid-mcp-core/src/tests/startup.rs
+crates/plomid-security/src/tests/auth.rs
+src/tests/cli.rs
+```
+
+Live tests are opt-in with `#[ignore]` and require environment variables
+listed in [Testing and verification](/development/testing). Do not weaken or
+delete security/negative tests to make a change pass.
+
+## Change conventions
+
+- Preserve the public MCP tool names, input schemas, scopes, result envelopes,
+  and stable error categories unless the change explicitly updates their
+  contracts and docs.
+- Keep SQL policy conservative and fail closed for anything that cannot be
+  analyzed safely. Never add a read-only bypass that relies on database grants
+  alone.
+- Never return raw backend errors, credentials, connection URLs, bearer
+  digests, SQL parameters, or rows in error responses or ordinary logs.
+- Keep all inputs and outputs bounded (SQL bytes, parameters, rows, encoded
+  result bytes, timeouts, HTTP body/concurrency/rate, pool size).
+- Keep controlled writes off by default and require explicit server policy,
+  scope, approval token, idempotency key, and single DML validation.
+- Update relevant pages under `mcp-docs/` and internal developer notes under
+  `dev_docs/` with behavior, security, or contract changes.
+- Add negative tests for new policy checks and positive tests for documented
+  workflows.
+
+## Adding or changing a tool
+
+1. Define the input/output contracts with serde/schemars and bounded fields.
+2. Add authorization and schema-policy checks matching the operation class.
+3. Map invalid input, authorization, backend, and uncertain-write errors to
+   stable safe categories.
+4. Add mode gating if the tool has side effects; disabled tools must not be
+   advertised.
+5. Add module-local tests under the relevant `src/<module>/tests/` folder and
+   update `mcp-docs/tools/` plus the capability catalog and conformance scripts
+   if the advertised tool set changes.
+6. Run the full verification gate.

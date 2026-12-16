@@ -1,0 +1,135 @@
+---
+title: "Database adapter"
+description: "PLOMID PostgreSQL-wire driver behavior, read-only transaction fallback, schema policy, parameter compatibility, connection safety, and tests."
+---
+
+# Database adapter
+
+Implementation: `crates/plomid-mcp-core/src/database/plomid.rs`. Contracts and
+data types: `crates/plomid-mcp-core/src/database/adapter.rs`.
+
+## Connection and TLS
+
+`PlomidSqlDatabase::new` builds a `deadpool_postgres` pool using the URL's
+`sslmode`. Rustls validates certificates against native roots (including
+`SSL_CERT_FILE` support when provided by the native cert loader), with a
+maintained WebPKI-root fallback when no native bundle exists. There is no
+certificate-verification bypass.
+
+Pool manager recycling uses:
+
+```rust
+RecyclingMethod::Custom("RESET search_path".into())
+```
+
+This resets session-scoped schema policy before reuse and verifies the
+connection can execute a simple statement; broken/busy connections fail
+recycling and are discarded.
+
+Control calls (`health`, `list_databases`, `list_schemas`, `list_tables`,
+`describe_table`) use a 5-second deadline. Query and write calls use the
+validated per-request timeout plus a `max_concurrent_queries` semaphore.
+Connections are detached/discarded from the pool when:
+
+- `RESET search_path` fails after a schema-scoped table-function fallback;
+- a read query times out (the connection may be left with pending protocol
+  state);
+- database health query times out;
+- a controlled-write transaction/query/commit fails or times out (unknown
+  transaction state).
+
+## Read query path
+
+`query()` acquires a concurrency permit and pooled client, then:
+
+1. Starts a `READ ONLY` transaction.
+2. Applies `SET LOCAL search_path TO <allowed>, pg_catalog` when schema policy
+   is present.
+3. Executes through `run_read_query`.
+4. If PLOMID rejects a table function inside an explicit transaction
+   (`table function ... inside explicit transactions is not yet supported`),
+   rolls back and retries the same validated read on the connection outside a
+   transaction.
+5. Schema-scoped fallback uses `SET search_path TO ...`; afterwards it issues
+   `RESET search_path`. If reset fails/times out, logs a warning and discards
+   the connection with `Object::take` instead of returning it to the pool. If
+   applying session scope fails/times out, the connection is also discarded
+   and the request errors.
+
+This fallback is required for documented PLOMID relations such as
+`SELECT * FROM plomid_stat_counters()` because PLOMID currently refuses table
+functions inside explicit transactions. SQL policy still guarantees a single
+validated read-only statement; database role privileges remain authoritative.
+
+`run_read_query` is generic over `tokio_postgres::GenericClient`, so the
+transaction and fallback connection execute the same code.
+
+## Parameter compatibility
+
+PLOMID versions differ in extended-protocol placeholder support. The adapter:
+
+- uses protocol-bound parameters when no parameters are supplied;
+- uses compatibility substitution when parameters are supplied or when the
+  backend reports `expected 0 parameters`;
+- vector SQL (`sql.to_ascii_lowercase().contains("vector")`) takes the simple
+  query path;
+- substitution is implemented in `crates/plomid-mcp-core/src/sql/lexer.rs`
+  (`crate::sql::substitute_parameters`), preserving strings, escape strings,
+  dollar quotes, comments, quoted identifiers, and arrays;
+- rejects unused parameters, missing values, `$0`, NUL bytes, and unterminated
+  quotes/comments;
+- reports substitution in `warnings`.
+
+`simple_query_result` converts text values to JSON numbers/bools/arrays where
+safe. Non-finite numeric values (`NaN`, `Infinity`) are preserved as JSON
+strings rather than becoming invalid/null JSON.
+
+## Row conversion
+
+`row_to_json` decodes bool, int2/int4/int8, float/numeric, date/time/timestamp,
+timestamptz, text arrays, JSON/JSONB. Unknown types use `RawPLOMIDValue` to
+preserve text or hex-encoded bytes.
+
+Rows are capped by `row_limit` and encoded-byte `max_result_bytes`; setting
+either marks `truncated`. Empty extended-protocol results recover column names
+with a metadata-only prepare and preserve the empty result if prepare is
+unsupported.
+
+## Schema metadata
+
+- `list_databases`: `pg_database` where `datallowconn`
+- `list_schemas`: `information_schema.schemata`
+- `list_tables`: `information_schema.tables` (defaults `public`)
+- `describe_table`: `information_schema.columns`, `table_constraints` +
+  `key_column_usage`, and `pg_indexes`; returns
+  `{schema, name, columns, keys, indexes}`
+
+Schema/table identifiers are escaped with SQL literal quoting in adapter
+metadata queries; the MCP tool layer additionally validates identifier length
+and rejects control characters and enforces authenticated schema allowlists.
+
+## Controlled write path
+
+`execute()`:
+
+1. Substitutes parameters via the shared lexer.
+2. Starts a transaction, applies local schema `search_path`.
+3. Runs `simple_query`, counts the last `CommandComplete` affected rows.
+4. Commits and reports `committed: true`.
+
+If start/query/commit fails or times out, the connection is discarded; commit
+errors carry uncertainty context (`outcome may be uncertain`), which
+`mcp/tools.rs` maps to `WRITE_OUTCOME_UNCERTAIN`. The adapter never claims
+rollback when commit outcome is unknown.
+
+## Tests
+
+- Unit tests: `crates/plomid-mcp-core/src/database/tests/plomid.rs` (parameter
+  substitution, helper quoting, simple value parsing, explicit-transaction
+  table-function error classification).
+- Live tests: `crates/plomid-mcp-core/src/database/tests/live.rs` (opt-in with
+  `PLOMID_TEST_DATABASE_URL` and optional `PLOMID_TEST_TLS_DATABASE_URL`):
+  parameterized queries, empty metadata, truncation, invalid SQL, and
+  observability table-function fallback with and without allowed schemas.
+
+See [Live qualification](/live-qualification).

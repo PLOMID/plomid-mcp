@@ -1,0 +1,82 @@
+---
+title: "Request lifecycle"
+description: "How MCP tool calls move through transports, validation, policy, database adapter, and response bounds."
+---
+
+# Request lifecycle
+
+Every MCP request crosses the same layered boundary even though tools have
+different policies:
+
+```text
+MCP client
+  -> STDIO or Streamable HTTP (/mcp)
+  -> rmcp protocol service (initialize, tools, prompts)
+  -> HTTP middleware (observe, auth/scope/schema identity, rate, concurrency)
+  -> tool dispatch (plomid.*)
+  -> SQL/request validation and schema policy
+  -> McpServer database operation
+  -> PlomidDatabase adapter
+       -> read-only transaction (default) or controlled-write transaction
+       -> documented PLOMID SQL wire interface
+  -> bounded JSON tool result or redacted stable error
+```
+
+## Status and capability calls
+
+`plomid.status` checks database health with a bounded call and maps failures
+to `configured-but-not-connected` without exposing connection details.
+`plomid.capabilities` is static and does not require database connectivity.
+Both require `mcp:read` for authenticated HTTP identities.
+
+## Metadata calls
+
+`plomid.schema.*` operations require `schema:read`. Schema identifiers are
+validated for emptiness, length, and control characters before dispatch.
+Authenticated identity schema allowlists are enforced before database access;
+`list_schemas` filters results by the allowlist. Database visibility and grants
+remain authoritative.
+
+## Read and EXPLAIN calls
+
+`plomid.sql.query` and `plomid.sql.explain`:
+
+1. Check `sql:read`.
+2. Reject empty, oversized, NUL-containing, or multi-statement input using a
+   comment/quote-aware lexer that understands quoted identifiers, dollar
+   quotes, escape strings, nested block comments, and statement boundaries.
+3. Classify the first significant keyword and reject mutations, DDL/DCL,
+   transaction control, and administrative statements in read-only mode.
+4. Parse and inspect read statements for data-modifying CTEs, `EXPLAIN` of
+   mutations, `SELECT ... INTO`, and row-lock clauses; PLOMID-specific syntax
+   that cannot be parsed fails closed for `WITH`/`EXPLAIN` and is conservatively
+   checked for `INTO` on plain reads.
+5. Enforce schema scope on statically qualified relations and functions.
+6. Apply row, byte, parameter, and timeout bounds (call values are clamped and
+   capped by server settings).
+7. Run through the pool with a read-only transaction by default; PLOMID table
+   functions rejected inside explicit transactions are retried as the same
+   validated single read on a session-scoped path with `search_path` reset
+   and connection discard on failed reset.
+8. Return columns, rows, truncation, warnings, request ID, elapsed time, and
+   retryable metadata; backend errors are redacted to `BACKEND_UNAVAILABLE`.
+
+## Controlled-write calls
+
+`plomid.sql.execute` is removed from the MCP route table unless the server is
+in `controlled-write` mode with `write_enabled = true`. When enabled it
+requires `sql:write`, a configured approval digest and matching raw approval
+token, a 16–256 character idempotency key reserved before dispatch, a single
+`INSERT`/`UPDATE`/`DELETE`/`MERGE` statement, schema policy, and database write
+grants. The write runs in a transaction and reports commit status; commit
+timeouts/errors map to `WRITE_OUTCOME_UNCERTAIN` so clients verify state
+before retrying.
+
+## Transport boundaries
+
+- **STDIO** bounds each newline-delimited frame to 4 MiB and keeps STDOUT
+  protocol-only; logs go to STDERR.
+- **Streamable HTTP** serves `/mcp`, `/healthz`, `/readyz`, and `/metrics`.
+  It validates Host/Origin, enforces body limits, rate limits per subject,
+  active request concurrency, authentication scopes, and adds defensive
+  response headers (`nosniff`, frame denial, no-referrer).

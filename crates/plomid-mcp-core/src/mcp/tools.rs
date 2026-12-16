@@ -43,16 +43,46 @@ fn invalid(error: impl std::fmt::Display) -> rmcp::ErrorData {
     rmcp::ErrorData::invalid_params(error.to_string(), None)
 }
 
-fn backend(_error: impl std::fmt::Display) -> rmcp::ErrorData {
+fn backend(error: impl std::fmt::Display) -> rmcp::ErrorData {
     // Backend messages can contain SQL identifiers, server details, or data
     // supplied by an untrusted endpoint. Keep the client error stable and
     // non-sensitive; detailed diagnostics belong in an explicitly protected
     // database-side logging system.
+    let detail = error.to_string().to_ascii_lowercase();
+    if detail.contains("outcome may be uncertain") {
+        tracing::warn!(
+            error_class = "write_outcome_uncertain",
+            "database write outcome is uncertain"
+        );
+        return rmcp::ErrorData::internal_error(
+            "WRITE_OUTCOME_UNCERTAIN: commit status is unknown; verify database state before retrying",
+            None,
+        );
+    }
     tracing::warn!(
         error_class = "backend_operation_failed",
         "database operation failed"
     );
     rmcp::ErrorData::internal_error("BACKEND_UNAVAILABLE: database operation failed", None)
+}
+
+const MAX_IDENTIFIER_BYTES: usize = 256;
+
+fn validate_identifier(value: &str, label: &str) -> Result<(), rmcp::ErrorData> {
+    if value.is_empty() {
+        return Err(invalid(format!("{label} is required")));
+    }
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        return Err(invalid(format!(
+            "{label} exceeds the {MAX_IDENTIFIER_BYTES} byte identifier limit"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "{label} must not contain control characters"
+        )));
+    }
+    Ok(())
 }
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -179,7 +209,9 @@ impl McpServer {
         Parameters(request): Parameters<SchemaRequest>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         AuthPolicy::authorize("schema:read").map_err(invalid)?;
-        enforce_schema_access(request.schema.as_deref().unwrap_or("public"))?;
+        let schema = request.schema.as_deref().unwrap_or("public");
+        validate_identifier(schema, "schema")?;
+        enforce_schema_access(schema)?;
         structured(
             self.database
                 .list_tables(request.schema)
@@ -197,9 +229,8 @@ impl McpServer {
         Parameters(request): Parameters<DescribeTableRequest>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         AuthPolicy::authorize("schema:read").map_err(invalid)?;
-        if request.schema.is_empty() || request.table.is_empty() {
-            return Err(invalid("schema and table are required"));
-        }
+        validate_identifier(&request.schema, "schema")?;
+        validate_identifier(&request.table, "table")?;
         enforce_schema_access(&request.schema)?;
         structured(
             self.database
@@ -324,17 +355,5 @@ impl McpServer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::backend;
-
-    #[test]
-    fn backend_errors_do_not_return_backend_supplied_details() {
-        let error = backend("password=synthetic-secret; SQL: SELECT * FROM private.customers");
-        assert_eq!(
-            error.message,
-            "BACKEND_UNAVAILABLE: database operation failed"
-        );
-        assert!(!error.message.contains("synthetic-secret"));
-        assert!(!error.message.contains("private.customers"));
-    }
-}
+#[path = "tests/tools.rs"]
+mod tests;

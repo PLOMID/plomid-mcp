@@ -1,0 +1,49 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "PLOMID-MCP Internal Developer Docs",
+  "description": "Internal engineering reference for PLOMID-MCP architecture, internals, SQL policy, transports, database adapter, testing, and live qualification.",
+  "colors": {
+    "primary": "#0E7490",
+    "light": "#06B6D4",
+    "dark": "#083344"
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Developer Guide",
+        "icon": "code",
+        "pages": [
+          "index",
+          "architecture",
+          "configuration",
+          "development",
+          "testing",
+          "operations",
+          "security",
+          "review-checklist"
+        ]
+      },
+      {
+        "group": "Internals",
+        "icon": "layer-group",
+        "pages": [
+          "mcp-server",
+          "sql-policy",
+          "database-adapter",
+          "transports"
+        ]
+      },
+      {
+        "group": "Qualification",
+        "icon": "flask",
+        "pages": ["live-qualification"]
+      }
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/plomid/plomid-mcp"
+    }
+  }
+}

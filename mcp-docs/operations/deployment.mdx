@@ -1,0 +1,159 @@
+---
+title: "Deployment guide"
+description: "Production deployment, TLS, probes, graceful shutdown, container and service-manager patterns, and upgrades."
+---
+
+# Deployment guide
+
+PLOMID-MCP is a stateless adapter process. It does not bundle PLOMID, store
+database files, or persist application data. Persistent state is limited to
+the in-process controlled-write idempotency map, which is lost on restart and
+is not a durable deduplication store.
+
+## Deployment checklist
+
+- [ ] Build from the pinned toolchain with `cargo build --release --locked`.
+- [ ] Run as a dedicated non-root service account with a protected
+      configuration file and TLS key (mode `0600` where applicable).
+- [ ] Inject `PLOMID_DATABASE_URL` and other secrets at runtime; never bake
+      them into images or source control.
+- [ ] Use least-privilege PLOMID database roles: read-only grants for
+      read-only deployments, separate write grants only when controlled writes
+      are enabled.
+- [ ] Verify the PLOMID server certificate against a trusted CA; set
+      `SSL_CERT_FILE` for a private CA. Never disable certificate verification.
+- [ ] For non-loopback HTTP binds, configure `tls_cert`, `tls_key`, and bearer
+      token digests under `auth`.
+- [ ] Set explicit `allowed_hosts` and `allowed_origins` for the deployed
+      hostname/client origins.
+- [ ] Restrict `/healthz`, `/readyz`, and `/metrics` at the network/proxy
+      boundary if they should not be reachable by untrusted networks.
+- [ ] Tune `pool_size`, `max_concurrent_queries`, `http_concurrency`,
+      `rate_limit_per_minute`, `max_rows`, and `max_result_bytes` for workload
+      and database capacity.
+- [ ] Configure log shipping for STDERR JSON logs with redaction intact.
+
+## Configuration validation and startup
+
+Always validate before rollout:
+
+```bash
+export PLOMID_MCP_CONFIG=/etc/plomid-mcp/plomid-mcp.toml
+plomid-mcp validate
+plomid-mcp capabilities >/tmp/plomid-capabilities.json
+plomid-mcp doctor
+```
+
+`validate` rejects unknown TOML keys, invalid bounds, mismatched TLS
+certificate/key settings, missing TLS files, invalid auth token entries, and
+non-loopback binds without TLS. `doctor` checks configuration and live
+database connectivity and exits non-zero when the database is unavailable.
+
+## TLS and network placement
+
+For direct HTTPS deployment:
+
+```toml
+bind = "0.0.0.0:8443"
+allowed_hosts = ["mcp.example.internal"]
+allowed_origins = ["https://client.example.internal"]
+tls_cert = "/etc/plomid-mcp/tls/server.crt"
+tls_key = "/etc/plomid-mcp/tls/server.key"
+
+[auth]
+required = true
+
+[[auth.tokens]]
+token_sha256 = "<64 hex character SHA-256 digest>"
+subject = "data-assistant"
+scopes = ["mcp:read", "sql:read", "schema:read"]
+schemas = ["public"]
+```
+
+If terminating TLS at a trusted reverse proxy, keep auth required and bind the
+adapter to loopback or a private network interface; only the proxy should
+reach the adapter. Do not expose a loopback-auth-disabled server on a public
+interface. The adapter itself rejects non-loopback binds without direct TLS,
+so proxied deployments should bind to loopback/private addresses and let the
+proxy terminate public TLS.
+
+## Service-manager pattern
+
+Example systemd unit (adjust paths and user):
+
+```ini
+[Unit]
+Description=PLOMID-MCP model context protocol adapter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=plomid-mcp
+Group=plomid-mcp
+EnvironmentFile=/etc/plomid-mcp/environment
+ExecStart=/usr/local/bin/plomid-mcp --config /etc/plomid-mcp/plomid-mcp.toml http
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/plomid-mcp
+TimeoutStopSec=35
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The server handles `SIGINT` and `SIGTERM` and performs graceful HTTP shutdown
+with a bounded drain window (up to 30 seconds for the TLS listener). STDIO
+mode exits when the client closes the input stream.
+
+## Container deployment
+
+The repository Dockerfile uses a multi-stage build and runs as non-root UID/GID
+10001. It contains no credentials, PLOMID database, or storage files.
+
+```bash
+docker build -t plomid-mcp:local .
+docker run --rm -i \
+  -e PLOMID_DATABASE_URL='postgresql://USER:PASSWORD@host.docker.internal:5432/DATABASE' \
+  plomid-mcp:local stdio
+```
+
+For HTTP, mount configuration, certificate, and key files read-only, set
+`PLOMID_MCP_CONFIG`, inject secrets at runtime, and verify `SSL_CERT_FILE` for
+private database CAs. `docker stop` sends a termination signal that follows the
+server's graceful shutdown path. Use a reachable database hostname or shared
+container network, not container `localhost`.
+
+## Health probes, metrics, and logs
+
+| Endpoint / stream | Meaning |
+|---|---|
+| `GET /healthz` | Process liveness; returns `200 ok\n` while serving. |
+| `GET /readyz` | Bounded (2s) live database check; `200 ready\n` or `503 database unavailable\n`. |
+| `GET /metrics` | Prometheus-style aggregate HTTP counters and active request gauge. |
+| STDERR | Human-readable colored logs on terminals; JSON logs when redirected; secrets and request data excluded. |
+
+Set `RUST_LOG`/`--log-level` within reason and `NO_COLOR=1` to disable terminal
+ANSI colors. Request spans use generated IDs with method and path only;
+authorization headers, SQL text/parameters, rows, tenants, and database URLs
+are excluded.
+
+## Upgrade and rollback
+
+1. Validate the new binary with `--version`, `validate`, and `capabilities`.
+2. Run tests/smoke checks against an authorized disposable endpoint and a
+   staging copy of configuration.
+3. Retain the previous binary and private configuration for rollback.
+4. Stop or drain traffic, replace the binary during a controlled restart, then
+   verify `/healthz`, `/readyz`, MCP initialization, `tools/list`, and a safe
+   read.
+5. On failure, stop the new process, restore the previous binary/config, and
+   repeat health and MCP checks.
+
+The adapter provides no database backup/restore mechanism. If a controlled
+write returned `WRITE_OUTCOME_UNCERTAIN`, verify database state before
+retrying; never assume rollback happened.

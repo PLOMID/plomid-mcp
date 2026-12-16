@@ -1,0 +1,59 @@
+---
+title: "Error model and retries"
+description: "Stable MCP, HTTP, backend, and write-outcome error categories with safe retry guidance."
+---
+
+# Error model and retries
+
+Errors are deliberately categorized and sanitized. Client error messages do
+not include database URLs, passwords, bearer tokens, raw backend errors, SQL
+parameters, or returned rows.
+
+## MCP tool errors
+
+| Condition | Shape | Retry guidance |
+|---|---|---|
+| Invalid tool arguments or JSON schema | JSON-RPC invalid params (`-32602`) | Fix the request; do not retry unchanged. |
+| Unsupported SQL, multiple statements, read-only violation, schema-policy denial, identifier/limit validation | JSON-RPC invalid params (`-32602`) | Fix SQL or arguments. |
+| Unknown tool or unknown prompt | JSON-RPC invalid params (`-32602`) | Refresh `tools/list` or `prompts/list`; do not assume disabled tools exist. |
+| Missing/insufficient scope in an authenticated request | Tool authorization error or HTTP `403` | Provision the required scope in server auth config. |
+| Database unavailable, query error, or redacted backend failure | `BACKEND_UNAVAILABLE: database operation failed` | Treat as potentially transient. Check server/readiness and retry with bounded backoff only for idempotent reads. |
+| Controlled-write commit timeout/error | `WRITE_OUTCOME_UNCERTAIN: commit status is unknown; verify database state before retrying` | Do not blindly retry. Read application state first; use a new idempotency key only after confirming the write is absent. |
+| HTTP rate/concurrency limit | HTTP `429` | Back off and retry later; respect per-subject rate limits. |
+| HTTP request body too large | HTTP `413` | Reduce payload size or server limit within validated bounds. |
+| HTTP malformed body/content | HTTP `400`/`415`/`422` | Fix content type or JSON. |
+| `/readyz` database unavailable | HTTP `503` with `database unavailable\n` | Process is alive but not ready for database work; check PLOMID connectivity. |
+
+## Authentication and authorization status codes
+
+HTTP authentication and authorization run before MCP tool dispatch for `/mcp`
+and `/mcp/*` paths:
+
+- `401 Unauthorized` — missing or malformed bearer authorization when auth is
+  required.
+- `403 Forbidden` — invalid bearer token digest, or Host/Origin validation
+  rejection from the Streamable HTTP transport.
+- `404 Not Found` — unknown path such as `/mcp-invalid`. Similar paths are not
+  treated as MCP paths.
+
+Authentication failure responses never echo the presented credential.
+
+## Retry rules
+
+1. Retry only idempotent reads, and only after checking status/readiness or
+   after a transient backend failure.
+2. Never retry a controlled write solely because of a timeout or transport
+   disconnect. Use `WRITE_OUTCOME_UNCERTAIN` as the signal to verify state.
+3. Honor the server's `idempotency_key` reservation. Reusing an active key is
+   rejected without executing the write.
+4. Invalid-params and policy errors are deterministic; fix the request instead
+   of retrying.
+5. Bound client retries and timeouts. The server's execution timeout does not
+   guarantee that a database-side operation stopped immediately; the adapter
+   discards connections left in an unknown state.
+
+## Observability while diagnosing
+
+Use `/healthz`, `/readyz`, aggregate `/metrics`, and redacted server logs.
+Do not place raw tokens, SQL parameters, full customer rows, or private keys
+in logs, tickets, or chat transcripts.

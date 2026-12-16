@@ -1320,10 +1320,8 @@ dependencies = [
  "anyhow",
  "clap",
  "plomid-mcp-core",
- "plomid-security",
  "rmcp",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 

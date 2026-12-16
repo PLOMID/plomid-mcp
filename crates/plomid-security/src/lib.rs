@@ -14,17 +14,20 @@
 // request-scoped tenant/schema context shared by every PLOMID transport.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthFileConfig {
     pub required: Option<bool>,
     pub tokens: Option<Vec<AuthTokenConfig>>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthTokenConfig {
     pub token_sha256: String,
     pub subject: String,
@@ -35,11 +38,43 @@ pub struct AuthTokenConfig {
     pub schemas: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuthPolicy {
     pub required: bool,
     tokens: HashMap<String, AuthIdentity>,
 }
+
+impl fmt::Debug for AuthPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthPolicy")
+            .field("required", &self.required)
+            .field(
+                "tokens",
+                &format_args!("<{} redacted credential entries>", self.tokens.len()),
+            )
+            .finish()
+    }
+}
+
+/// Stable authentication failure categories shared by HTTP middleware and
+/// tool authorization checks. Error text never includes presented credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthError {
+    Required,
+    AccessDenied,
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Required => formatter.write_str("AUTH_REQUIRED"),
+            Self::AccessDenied => formatter.write_str("ACCESS_DENIED"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
 
 #[derive(Clone, Debug)]
 pub struct AuthIdentity {
@@ -69,9 +104,22 @@ tokio::task_local! {
     static REQUEST_IDENTITY: Option<RequestIdentity>;
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (left_byte, right_byte) in left.iter().zip(right) {
+        difference |= left_byte ^ right_byte;
+    }
+    difference == 0
+}
+
 impl AuthPolicy {
     pub fn verify_token_digest(token: &str, expected_digest: &str) -> bool {
-        hex_digest(token.as_bytes()) == expected_digest.trim().to_ascii_lowercase()
+        let expected = expected_digest.trim().to_ascii_lowercase();
+        let actual = hex_digest(token.as_bytes());
+        constant_time_eq(actual.as_bytes(), expected.as_bytes())
     }
 
     pub fn from_file(config: AuthFileConfig, default_required: bool) -> anyhow::Result<Self> {
@@ -86,6 +134,12 @@ impl AuthPolicy {
             }
             if token.subject.trim().is_empty() {
                 anyhow::bail!("auth token subject must not be empty");
+            }
+            if token.scopes.iter().any(|scope| scope.trim().is_empty()) {
+                anyhow::bail!("auth token scopes must not contain empty entries");
+            }
+            if token.schemas.iter().any(|schema| schema.trim().is_empty()) {
+                anyhow::bail!("auth token schema allowlists must not contain empty entries");
             }
             if tokens
                 .insert(
@@ -114,7 +168,7 @@ impl AuthPolicy {
             .and_then(|value| value.to_str().ok())
         else {
             if self.required {
-                anyhow::bail!("AUTH_REQUIRED");
+                return Err(AuthError::Required.into());
             }
             return Ok(RequestIdentity {
                 subject: "local-anonymous".into(),
@@ -123,14 +177,17 @@ impl AuthPolicy {
                 schemas: Vec::new(),
             });
         };
-        let token = header
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| anyhow::anyhow!("AUTH_REQUIRED"))?;
+        let Some((scheme, token)) = header.split_once(' ') else {
+            return Err(AuthError::Required.into());
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+            return Err(AuthError::Required.into());
+        }
         let digest = hex_digest(token.as_bytes());
         let identity = self
             .tokens
             .get(&digest)
-            .ok_or_else(|| anyhow::anyhow!("ACCESS_DENIED"))?;
+            .ok_or_else(|| anyhow::anyhow!(AuthError::AccessDenied))?;
         Ok(RequestIdentity {
             subject: identity.subject.clone(),
             tenant: identity.tenant.clone(),
@@ -141,13 +198,13 @@ impl AuthPolicy {
 
     pub fn authorize(scope: &str) -> anyhow::Result<()> {
         if let Ok(identity) = REQUEST_IDENTITY.try_with(|identity| identity.clone()) {
-            let identity = identity.ok_or_else(|| anyhow::anyhow!("AUTH_REQUIRED"))?;
+            let identity = identity.ok_or_else(|| anyhow::anyhow!(AuthError::Required))?;
             if !identity
                 .scopes
                 .iter()
                 .any(|candidate| candidate == scope || candidate == "*")
             {
-                anyhow::bail!("ACCESS_DENIED");
+                anyhow::bail!(AuthError::AccessDenied);
             }
         }
         Ok(())
@@ -170,78 +227,5 @@ fn hex_digest(value: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{AuthFileConfig, AuthPolicy, AuthTokenConfig};
-    use axum::http::{HeaderMap, HeaderValue};
-
-    const SECRET_DIGEST: &str = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
-
-    #[test]
-    fn rejects_required_policy_without_tokens() {
-        assert!(
-            AuthPolicy::from_file(
-                AuthFileConfig {
-                    required: Some(true),
-                    tokens: None
-                },
-                false
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn authenticates_bearer_identity_from_digest() {
-        let policy = AuthPolicy::from_file(
-            AuthFileConfig {
-                required: Some(true),
-                tokens: Some(vec![AuthTokenConfig {
-                    token_sha256: SECRET_DIGEST.into(),
-                    subject: "agent".into(),
-                    tenant: Some("tenant-a".into()),
-                    scopes: vec!["sql:read".into()],
-                    schemas: vec!["public".into()],
-                }]),
-            },
-            false,
-        )
-        .expect("policy");
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
-        let identity = policy.authenticate(&headers).expect("identity");
-        assert_eq!(identity.subject, "agent");
-        assert_eq!(identity.tenant.as_deref(), Some("tenant-a"));
-    }
-
-    #[test]
-    fn rejects_missing_and_unknown_bearer_tokens_without_echoing_them() {
-        let policy = AuthPolicy::from_file(
-            AuthFileConfig {
-                required: Some(true),
-                tokens: Some(vec![AuthTokenConfig {
-                    token_sha256: SECRET_DIGEST.into(),
-                    subject: "agent".into(),
-                    tenant: None,
-                    scopes: vec!["sql:read".into()],
-                    schemas: Vec::new(),
-                }]),
-            },
-            false,
-        )
-        .expect("policy");
-
-        let missing = policy
-            .authenticate(&HeaderMap::new())
-            .expect_err("missing token");
-        assert_eq!(missing.to_string(), "AUTH_REQUIRED");
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "authorization",
-            HeaderValue::from_static("Bearer not-secret"),
-        );
-        let unknown = policy.authenticate(&headers).expect_err("unknown token");
-        assert_eq!(unknown.to_string(), "ACCESS_DENIED");
-        assert!(!unknown.to_string().contains("not-secret"));
-    }
-}
+#[path = "tests/auth.rs"]
+mod tests;

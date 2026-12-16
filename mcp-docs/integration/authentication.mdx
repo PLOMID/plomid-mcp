@@ -1,0 +1,112 @@
+---
+title: "Authentication and authorization"
+description: "Bearer token digests, scopes, schema allowlists, rotation, and local STDIO differences."
+---
+
+# Authentication and authorization
+
+Authentication is an HTTP transport boundary. STDIO relies on local process
+access and database credentials; there is no HTTP bearer identity layer in
+STDIO mode. In both transports, server-side SQL/write policy and database
+grants still apply.
+
+## Configuration model
+
+HTTP bearer identities are configured only in TOML under `auth`. Store
+SHA-256 digests, never raw bearer tokens:
+
+```toml
+[auth]
+required = true
+
+[[auth.tokens]]
+token_sha256 = "<64-character lowercase or uppercase SHA-256 hex digest>"
+subject = "service-reader"
+tenant = "tenant-a"
+scopes = ["mcp:read", "sql:read", "schema:read"]
+schemas = ["public", "reporting"]
+```
+
+Rules enforced at startup:
+
+- `token_sha256` must be exactly 64 hexadecimal characters.
+- Digests must be unique; duplicate digests are rejected.
+- `subject` must be non-empty.
+- Empty entries in `scopes` or `schemas` are rejected.
+- Unknown fields in the `[auth]` object or token entries are rejected.
+- `required = true` with no tokens is rejected.
+- Non-loopback binds default to required authentication and require TLS.
+- Binding to loopback may run with auth disabled for local development.
+
+Generate a digest without storing the raw token in configuration:
+
+```bash
+# Prompt for or read the token from your secret manager; do not put it in shell history.
+printf '%s' "$PLOMID_HTTP_TOKEN" | sha256sum
+# macOS:
+printf '%s' "$PLOMID_HTTP_TOKEN" | shasum -a 256
+```
+
+The HTTP bearer token and the controlled-write approval token are separate
+credentials with separate digests. Do not reuse one for the other.
+
+## Scopes
+
+Scopes are enforced per operation through an authenticated request context:
+
+| Scope | Operations |
+|---|---|
+| `mcp:read` | `plomid.status`, `plomid.capabilities` |
+| `sql:read` | `plomid.sql.query`, `plomid.sql.explain` |
+| `schema:read` | `plomid.schema.list_databases`, `list_schemas`, `list_tables`, `describe_table` |
+| `sql:write` | `plomid.sql.execute` when controlled-write is enabled |
+| `*` | Wildcard matching any scope (use only for tightly controlled service identities) |
+
+Missing scopes produce authorization failures. `sql:write` does not by itself
+enable writes: the server must also be configured for `controlled-write` with
+`write_enabled = true`, a valid approval token digest, a matching raw approval
+token per call, a unique idempotency key, and database write grants.
+
+## Schema allowlists and tenant context
+
+`schema` allowlists are optional. When an identity has a non-empty `schemas`
+list:
+
+- `plomid.schema.list_schemas` returns only allowed schemas.
+- `plomid.schema.list_tables` and `plomid.schema.describe_table` reject
+  schemas outside the allowlist before calling the database.
+- `plomid.sql.query`, `plomid.sql.explain`, and `plomid.sql.execute` reject
+  statically qualified relations and functions outside the allowlist and apply
+  a session/local `search_path` scoped to the allowed schemas plus `pg_catalog`.
+- Database grants remain the final authority for unqualified objects, views,
+  and indirect access.
+
+`tenant` is identity metadata attached to the request. It is not a substitute
+for database row-level security, separate roles, or independent tenant
+isolation.
+
+## Authentication handling
+
+- `Authorization: Bearer <token>` is parsed case-insensitively for the scheme.
+- A missing or malformed authorization header returns `401` when auth is
+  required.
+- Unknown tokens return `403`; presented tokens are never echoed.
+- Token digest checks use constant-time comparison.
+- Debug output for the auth policy redacts credential entries.
+- `/mcp` and `/mcp/*` require authentication when configured. `/healthz`,
+  `/readyz`, and `/metrics` are probes/metrics endpoints and are not protected
+  by bearer auth; restrict them at the network boundary when needed.
+- `Host` and `Origin` validation and HTTP body limits are applied by the
+  Streamable HTTP transport in addition to auth.
+
+## Rotation and compromise
+
+1. Provision the new digest for the same or a new subject in TOML.
+2. Distribute the new raw token through the client secret store.
+3. Restart the service during a controlled window; configuration is loaded at
+   startup.
+4. Revoke the old token in the secret manager and remove its digest entry.
+5. If a token may have leaked, restrict network access, preserve redacted logs,
+   rotate the credential, and review database audit/privilege state.
+
+Never log raw tokens, digests, authorization headers, or private keys.

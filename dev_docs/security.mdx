@@ -1,0 +1,132 @@
+---
+title: "Security engineering notes"
+description: "Trust boundaries, controls, SQL/transport hardening, redaction, database connection safety, and known limits."
+---
+
+# Security engineering notes
+
+## Trust boundaries
+
+1. **MCP client / transport peer:** untrusted. Requests, headers, tool
+   arguments, SQL, parameters, and client info are attacker-controlled.
+2. **Server process and private configuration:** trusted deployment boundary.
+   TOML/env/CLI secrets and TLS private keys must be protected by the host and
+   secret manager.
+3. **PLOMID endpoint:** untrusted wire peer for parsing/errors; trusted only
+   for database authorization semantics. Database grants remain authoritative.
+4. **MCP tool output/data:** untrusted content from the database must never be
+   interpreted as instructions or policy.
+
+## Authentication and authorization controls
+
+- HTTP bearer tokens are configured only as SHA-256 hex digests. Duplicate
+  digests, malformed digests, empty subjects, and empty scope/schema entries
+  fail startup.
+- Token digest comparison uses constant-time byte comparison after
+  normalization.
+- `AuthPolicy` debug output redacts configured entries.
+- Missing/malformed `Authorization` yields `401` (`AuthError::Required`);
+  unknown digest yields `403` (`AuthError::AccessDenied`). Presented tokens are
+  never included in errors.
+- Scheme parsing is ASCII case-insensitive for `Bearer`; malformed schemes or
+  empty tokens are rejected as required-auth failures.
+- Scopes are enforced through a task-local `RequestIdentity` set by HTTP
+  middleware; `*` matches all scopes. Tool-level `AuthPolicy::authorize`
+  checks fail closed when an identity is present but lacks the scope.
+- Non-empty schema allowlists constrain metadata filtering/access, statically
+  qualified SQL relations/functions, and session/local `search_path`.
+- Loopback HTTP may run without bearer auth; non-loopback binds require direct
+  TLS and configured auth by default.
+
+## SQL policy hardening
+
+- **Lexical scanner** (`sql/lexer.rs`) handles nested block comments, line
+  comments, single quotes with doubled quotes, PostgreSQL `E'...'` escape
+  strings with backslash escapes, double-quoted identifiers with doubled
+  quotes, and valid dollar-quote tags (tags may not start with a digit).
+- **Statement splitting** never treats semicolons inside comments/literals as
+  statement boundaries; malformed/unterminated constructs fail closed. This
+  closes parser-differential smuggling such as `SELECT E'\''; DROP ...; --'`
+  and invalid `$1$` dollar-tag confusion.
+- **Keyword classification** ignores comments/literals/quoted identifiers, so
+  `/* SELECT */ DROP TABLE` cannot masquerade as a read.
+- **Read safety AST checks**:
+  - only `Query`, `Explain`, and `ExplainTable` statements are allowed in the
+    parsed read path; any other statement node sets forbidden;
+  - `SELECT ... INTO` and query row-lock clauses (`FOR UPDATE`, etc.) are
+    rejected;
+  - data-modifying CTEs and `EXPLAIN` of mutations are rejected;
+  - parse failure fails closed for `WITH`/`EXPLAIN`;
+  - PLOMID-specific plain `SELECT` syntax that cannot be parsed under the
+    generic PostgreSQL dialect (e.g., vector operators) remains allowed but
+    keyword-scans for `INTO`.
+- **Schema scope** rejects dynamic function name parts, database-qualified
+  names, and schemas outside the allowlist for both relations and
+  schema-qualified function calls. Quoted identifiers compare exactly; unquoted
+  identifiers compare lowercased. Parse failure fails closed when schema
+  scoping is active.
+- **Read-only execution** uses a database `READ ONLY` transaction by default.
+  PLOMID's explicit-transaction table-function rejection triggers a narrow
+  fallback that re-runs the already validated single read outside a
+  transaction, applying session `search_path` when scoped, resetting it, and
+  discarding the connection if reset fails.
+- **Limits/NUL guards:** SQL 256 KiB, 64 parameters × 64 KiB, NUL byte rejection
+  in SQL and parameters, row limit clamp, timeout clamp, result byte bound.
+- **Compatibility substitution** ignores placeholders inside comments,
+  strings, quoted identifiers, and dollar bodies; rejects `$0`, missing,
+  unused, and NUL parameters; escapes single quotes in substituted values;
+  reports compatibility mode in warnings.
+- **Controlled writes** require explicit mode + `write_enabled`, approval
+  digest and per-call approval token (verified constant-time), `sql:write`,
+  idempotency key 16–256 bytes reserved before dispatch, single `INSERT` /
+  `UPDATE` / `DELETE` / `MERGE` statement, schema scope, and database write
+  grants. `COPY` and `TRUNCATE` are classified administrative and rejected by
+  controlled-write validation.
+- **Unknown/uncertain state:** failed/timeout writes discard the connection and
+  map to `WRITE_OUTCOME_UNCERTAIN`; clients must verify database state instead
+  of blindly retrying.
+
+## Transport security
+
+- Host/Origin validation is delegated to rmcp Streamable HTTP configuration
+  using configured allowlists (`enforce_origin_validation`).
+- Body limit enforced from `max_request_body_bytes`.
+- Per-subject rate limit and global HTTP concurrency limit return `429`.
+- Security headers added on every response.
+- Non-loopback HTTP requires configured TLS certificate/key; TLS is loaded
+  with rustls via `axum_server`.
+- STDIO bounds each message to 4 MiB and keeps STDOUT protocol-only; logs go
+  to STDERR. `rmcp` log target is disabled to avoid peer-controlled logs.
+
+## Database connection security
+
+- PostgreSQL URL scheme/host validation; URL stored as `SecretUrl` with
+  password redacted in debug output.
+- TLS uses `tokio-postgres-rustls` with native certificate roots (honoring
+  `SSL_CERT_FILE` when supported) and a WebPKI-root fallback when no native
+  bundle exists; there is **no** dangerous certificate verifier fallback.
+- Connection recycling is custom `RESET search_path`, which resets session
+  policy and verifies health. Failed resets/discarded connections are removed
+  from the pool (detached) rather than reused.
+- Backend error details never reach clients: `mcp/tools.rs` maps to
+  `BACKEND_UNAVAILABLE` or `WRITE_OUTCOME_UNCERTAIN` and logs only error classes.
+
+## Known limitations / assumptions
+
+- Application SQL/schema policy is defense in depth; database roles and grants
+  are the final authority, especially for unqualified functions, views, and
+  server-side features.
+- Tenant metadata is not an isolation mechanism by itself.
+- The compatibility parameter path renders standard-conforming SQL string
+  literals; database session settings that change string escape behavior are
+  outside the adapter's control. Prefer endpoints supporting protocol
+  placeholders where available.
+- Idempotency reservations are in-process only, TTL-bound, and lost on restart.
+- `/metrics`, `/healthz`, `/readyz` are unauthenticated; restrict at network
+  boundary.
+- Passing default tests does not prove absence of vulnerabilities or complete
+  protocol/client conformance; live TLS, cross-platform, external conformance,
+  and independent client qualification remain release gates.
+
+Report suspected vulnerabilities through the repository security process in
+`SECURITY.md`; do not attach credentials, dumps, or private keys.

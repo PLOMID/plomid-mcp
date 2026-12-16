@@ -1,21 +1,14 @@
 //
 // © 2026 PLOMID Technologies INDIA
 //
-// PLOMID — Platform for Modern Intelligence and Data
-//
-// Author: Sainath Sapa
-// Email: info.djsai@gmail.com
-// GitHub: https://github.com/sainathsapa
-// Organization: https://github.com/plomid
-//
-// Licensed under the Apache License, Version 2.0.
-//
-// Configuration regression tests covering safety defaults,
-// secret redaction, validation, and capability advertisement.
+// Configuration regression tests covering safety defaults, secret redaction,
+// validation, precedence, and capability advertisement.
 
-use plomid_mcp::config::{Config, OperatingMode, SecretUrl};
+use super::{Config, OperatingMode, SecretUrl};
+use crate::cli::Cli;
+use clap::Parser;
 use plomid_security::AuthPolicy;
-use tempfile::tempdir;
+use tempfile::{NamedTempFile, tempdir};
 
 fn config(database_url: Option<SecretUrl>) -> Config {
     Config {
@@ -51,10 +44,12 @@ fn validates_database_url_scheme_without_exposing_password() {
     let url = SecretUrl::parse("postgresql://reader:secret@localhost:5432/plomid").expect("url");
     assert_eq!(url.as_url().scheme(), "postgresql");
     assert!(!format!("{url:?}").contains("secret"));
+    assert!(SecretUrl::parse("mysql://reader@localhost/plomid").is_err());
+    assert!(SecretUrl::parse("postgresql:///plomid").is_err());
 }
 
 #[test]
-fn validates_http_limits_and_hosts() {
+fn validates_http_limits_hosts_and_ttl() {
     let directory = tempdir().expect("tempdir");
     let mut value = config(Some(
         SecretUrl::parse("postgresql://reader@localhost/plomid").unwrap(),
@@ -64,7 +59,71 @@ fn validates_http_limits_and_hosts() {
     value.max_request_body_bytes = 4 * 1024 * 1024;
     value.allowed_hosts.clear();
     assert!(value.validate().is_err());
+    value.allowed_hosts = vec!["localhost".into()];
+    value.allowed_hosts.push(" ".into());
+    assert!(value.validate().is_err());
+    value.allowed_hosts = vec!["localhost".into()];
+    value.allowed_origins = vec![String::new()];
+    assert!(value.validate().is_err());
+    value.allowed_origins.clear();
+    value.write_approval_ttl_secs = 0;
+    assert!(value.validate().is_err());
+    value.write_approval_ttl_secs = 2_592_001;
+    assert!(value.validate().is_err());
     assert!(directory.path().exists());
+}
+
+#[test]
+fn validates_tls_pair_and_non_loopback_requirements() {
+    let mut value = config(Some(
+        SecretUrl::parse("postgresql://reader@localhost/plomid").unwrap(),
+    ));
+    value.tls_cert = Some("/does/not/exist/cert.pem".into());
+    assert!(value.validate().is_err());
+    value.tls_key = None;
+    assert!(value.validate().is_err());
+    value.tls_cert = None;
+    value.bind = "0.0.0.0:8443".parse().unwrap();
+    assert!(value.validate().is_err());
+    value.tls_key = Some("/does/not/exist/key.pem".into());
+    value.tls_cert = Some("/does/not/exist/cert.pem".into());
+    assert!(value.validate().is_err());
+}
+
+#[test]
+fn rejects_unknown_toml_fields_and_cli_overrides_file_values() {
+    let unknown = NamedTempFile::new().expect("temp file");
+    std::fs::write(
+        unknown.path(),
+        "database_url = \"postgresql://reader@localhost/plomid\"\nunknown_field = true\n",
+    )
+    .expect("write");
+    let cli = Cli::try_parse_from([
+        "plomid-mcp",
+        "--config",
+        unknown.path().to_str().unwrap(),
+        "validate",
+    ])
+    .expect("cli");
+    assert!(Config::from_cli(&cli).is_err());
+
+    let valid = NamedTempFile::new().expect("temp file");
+    std::fs::write(
+        valid.path(),
+        "database_url = \"postgresql://reader@localhost/plomid\"\nmax_rows = 12\nmode = \"read-only\"\n",
+    )
+    .expect("write");
+    let cli = Cli::try_parse_from([
+        "plomid-mcp",
+        "--config",
+        valid.path().to_str().unwrap(),
+        "--max-rows",
+        "34",
+        "validate",
+    ])
+    .expect("cli");
+    let parsed = Config::from_cli(&cli).expect("config");
+    assert_eq!(parsed.max_rows, 34);
 }
 
 #[test]

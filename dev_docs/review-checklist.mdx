@@ -1,0 +1,83 @@
+---
+title: "Review and release checklist"
+description: "Security, contract, test, documentation, and verification checklist for PLOMID-MCP changes and releases."
+---
+
+# Review and release checklist
+
+Use this checklist for every non-trivial change and before tagging a release.
+
+## Code and security review
+
+- [ ] All SQL still passes one-statement and read-only validation; no parser or
+      lexer bypass introduced (comments, quoted identifiers, dollar quotes,
+      `E'...'` strings, nested comments, `SELECT INTO`, locks, CTEs, `EXPLAIN`).
+- [ ] Schema allowlists apply to relations, qualified functions, metadata
+      queries, and SQL `search_path`; database grants remain authoritative.
+- [ ] Parameters, SQL size, row limit, result bytes, timeout, body size, rate,
+      concurrency, pool, and STDIO frame limits are enforced and tested.
+- [ ] Controlled writes remain off by default and require mode, flag, approval
+      digest/token, `sql:write`, idempotency key, single DML statement, and
+      schema policy. `COPY`/`TRUNCATE` remain rejected.
+- [ ] Backend errors/products never leak credentials, URLs, SQL, parameters,
+      rows, or raw backend messages. Write uncertainty maps to
+      `WRITE_OUTCOME_UNCERTAIN`.
+- [ ] Auth digests case-normalized and constant-time compared; debug output
+      redacted; malformed/missing/unknown auth codes stable; no raw tokens
+      logged.
+- [ ] HTTP non-loopback requires TLS; Host/Origin/body/rate/concurrency and
+      security headers intact; `/mcp-invalid` not treated as MCP.
+- [ ] Database connection reuse resets session state (`RESET search_path`) and
+      discards connections after failed resets/timeouts/writes.
+- [ ] No new unsafe code; no lint/type suppressions added to bypass checks.
+- [ ] No inline tests added to production files; new tests live in dedicated
+      module/crate `tests/` folders.
+- [ ] There is no workspace-root `tests/` directory; each crate/module owns its
+      test files.
+
+## Tests
+
+- [ ] Positive and negative module tests added/updated for behavior changes.
+- [ ] `cargo fmt --all -- --check` passes.
+- [ ] `cargo test --workspace --all-targets --all-features --locked` passes
+      (ignored live tests reported separately).
+- [ ] `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
+      passes.
+- [ ] `cargo build --workspace --release --locked` passes.
+- [ ] `git diff --check` passes.
+- [ ] If tool catalog/protocol changed: capability conformance script and
+      `mcp-docs/tools/catalog.mdx` updated.
+- [ ] If transport/auth/HTTP changed: STDIO and HTTP smoke tests run on the
+      compiled binary; auth scenarios checked.
+
+## Documentation
+
+- [ ] `mcp-docs/` public usage/integration/config/operations/development pages
+      updated and new pages registered in `mcp-docs/docs.json`.
+- [ ] `dev_docs/` internal architecture/internals/testing/security/operations
+      pages updated and new pages registered in `dev_docs/docs.json`.
+- [ ] README/CONTRIBUTING/ARCHITECTURE/SECURITY consistent with behavior.
+- [ ] `python3 scripts/validate_docs.py` passes for both sites (navigation,
+      required pages, internal links, orphans).
+
+## Live/qualification (when applicable)
+
+- [ ] Live adapter test against authorized disposable PLOMID endpoint:
+      `cargo test -p plomid-mcp-core -- --ignored --nocapture`.
+- [ ] Optional TLS test run with `PLOMID_TEST_TLS_DATABASE_URL` and trusted CA
+      (`SSL_CERT_FILE`).
+- [ ] Live smoke: `PLOMID_MCP_SMOKE_DATABASE_URL` set for STDIO/HTTP scripts.
+- [ ] Endpoint harness: `scripts/live_plomid_qualification.py --url ...`.
+- [ ] Package validation: `scripts/validate_package.py <archive>`.
+- [ ] Upgrade/rollback qualification with current and previous release
+      archives when rolling out a release.
+- [ ] Record exact commands, exit codes, pass/fail/ignored counts, and
+      infrastructure limitations in release evidence.
+
+## Documentation site build (optional local)
+
+- [ ] Ensure `mcp-docs/docs.json` and `dev_docs/docs.json` parse as JSON and
+      navigation targets exist.
+- [ ] Verify Mintlify frontmatter title/description on changed/new pages.
+- [ ] Keep internal security/qualification details in `dev_docs`, not the
+      public `mcp-docs` site, unless intentionally public.

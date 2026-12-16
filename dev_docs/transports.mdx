@@ -1,0 +1,135 @@
+---
+title: "Transport internals"
+description: "STDIO framing and HTTP/HTTPS Streamable HTTP middleware, routing, auth, metrics, TLS, shutdown, and test behavior."
+---
+
+# Transport internals
+
+Implementation files:
+
+- `crates/plomid-mcp-core/src/transport/mod.rs`
+- `crates/plomid-mcp-core/src/transport/limited_stdio.rs`
+- `crates/plomid-mcp-core/src/transport/http.rs`
+- `src/main.rs` (STDIO/HTTP launch wiring)
+
+## STDIO
+
+`main.rs` constructs:
+
+```rust
+let input = LimitedLineReader::new(tokio::io::stdin(), MAX_STDIO_MESSAGE_BYTES);
+```
+
+`MAX_STDIO_MESSAGE_BYTES` is 4 MiB. `LimitedLineReader` wraps an `AsyncRead`
+and counts non-newline bytes since the last `\n`:
+
+- When a chunk contains `\n`, the counter resets.
+- If the count exceeds the configured max, `poll_read` returns
+  `io::ErrorKind::InvalidData` with a generic message (no secrets).
+- Reads are limited to an 8 KiB scratch chunk per poll and copy into the
+  caller's buffer.
+- Multiple valid newline-delimited messages are allowed as long as each line is
+  within the limit; tests cover chunk-boundary counting.
+
+`main.rs` logs readiness to STDERR via `startup::log_stdio_ready`, calls rmcp
+`ServerExt::serve((input, tokio::io::stdout()))`, then waits for
+`service.waiting()`. STDOUT contains only MCP frames; logs are STDERR-only.
+Malformed/oversized input causes process termination without non-protocol
+STDOUT; capability/stdio scripts assert this and assert secrets are absent from
+STDERR.
+
+## Streamable HTTP
+
+`transport::http::serve(server, config)`:
+
+1. Rejects non-loopback binds without `tls_cert` (defense in depth even though
+   `Config::validate` also does).
+2. Builds `StreamableHttpServerConfig`:
+   - allowed hosts from config,
+   - allowed origins + `enforce_origin_validation()`,
+   - JSON response mode (`with_json_response(true)`),
+   - legacy session mode disabled,
+   - max request body bytes,
+   - cancellation token.
+3. Creates `StreamableHttpService` with `LocalSessionManager` and a per-session
+   clone of `McpServer`.
+4. Builds `HttpState`: auth policy, semaphore for HTTP concurrency, rate map,
+   rate limit, metrics.
+5. Router:
+   - `GET /healthz` → `liveness`
+   - `GET /readyz` → `readiness(database)`
+   - `GET /metrics` → `metrics`
+   - `/mcp` nested rmcp Streamable HTTP service
+   - layers: `from_fn_with_state(http_state, authenticate)` then
+     `from_fn_with_state(http_state, observe)`; `observe` is outermost and
+     wraps auth/routing/response.
+
+### Middleware details
+
+**observe** (outermost):
+
+- Increments `requests_total`, assigns `request_id = http-<n>`.
+- Increments `active_requests`, creates `ActiveRequestGuard` whose `Drop`
+  decrements active and adds elapsed milliseconds to
+  `request_duration_ms_total`.
+- Runs request inside an `info_span!("http_request", request_id, method, path)`.
+- Counts 4xx/5xx status totals on response.
+- Inserts `x-content-type-options: nosniff`, `x-frame-options: DENY`,
+  `referrer-policy: no-referrer`.
+
+**authenticate**:
+
+- `is_mcp_path(path)` returns true only for exact `/mcp` or prefix `/mcp/`;
+  other paths bypass auth (probes/metrics/404).
+- `AuthPolicy::authenticate(headers)` distinguishes missing/malformed
+  (`AUTH_REQUIRED`) from unknown token (`ACCESS_DENIED`).
+- On success:
+  - logs authenticated path only (no headers/subject),
+  - `allow_rate(subject)` fixed 60s window (`429` over limit),
+  - `concurrency.try_acquire()` (`429` when exhausted),
+  - wraps `next.run(request)` in `AuthPolicy::scope(identity, ...)` so tools see
+    task-local identity/schemas/scopes; permit released after response.
+- On `AUTH_REQUIRED` increments `auth_failures_total`, returns `401`.
+- On other errors increments `auth_failures_total`, returns `403`.
+- Missing/malformed/unknown responses never echo credentials.
+
+### Probes, metrics, TLS, shutdown
+
+- `liveness`: `200 ok\n`.
+- `readiness`: `timeout(2s, database.health())`; ready only when connected;
+  otherwise `503 database unavailable\n`.
+- `metrics`: Prometheus text; see `dev_docs/operations.mdx` for metric list.
+- TLS path: when both cert/key exist, `RustlsConfig::from_pem_file` loads them;
+  `axum_server::bind_rustls` serves with a `Handle`; a spawned task waits for
+  shutdown signal, logs `shutdown signal received`, cancels the rmcp service
+  token, and calls `graceful_shutdown(Some(30s))`.
+- Plain path: binds `TcpListener`, logs endpoint, `axum::serve(...).with_graceful_shutdown`.
+- `wait_for_shutdown_signal` listens for `Ctrl-C` and, on Unix, `SIGTERM`
+  (falls back to Ctrl-C if signal registration fails).
+
+### HTTP tests
+
+`crates/plomid-mcp-core/src/transport/tests/http.rs`:
+
+- unit-style tests for `ActiveRequestGuard` metric release and `is_mcp_path`
+  matching `/mcp`, `/mcp/`, `/mcp/session` vs `/mcp-invalid`, `/mcpx`;
+- in-process server test on loopback ephemeral port with auth-required config:
+  waits for `/healthz`, checks `/metrics` status/headers/counters, `/readyz`
+  503 with unconfigured database, `/mcp` 401 without auth, 403 with bad token,
+  4xx with valid token and malformed body, `/mcp-invalid` 404, then aborts the
+  server task;
+- non-loopback bind without TLS returns an error from `serve`.
+
+`crates/plomid-mcp-core/src/transport/tests/limited_stdio.rs` covers the
+bounded STDIO reader.
+
+## Script-level transport qualification
+
+- `scripts/mcp_stdio_smoke.py`: negotiation (including older version
+  fallback), discovery, prompts, invalid/unknown calls, oversized STDIO frame
+  exit without stdout/env leak checks.
+- `scripts/mcp_http_smoke.py`: live process, probes, body limit, metrics,
+  shutdown, stderr redaction.
+- `scripts/mcp_capability_conformance.py`: STDIO + HTTP + auth suite including
+  Host/Origin, malformed/oversized requests, stateless `server/discover`, and
+  secret redaction.

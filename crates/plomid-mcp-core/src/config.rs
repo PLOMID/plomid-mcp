@@ -59,6 +59,7 @@ impl std::fmt::Debug for SecretUrl {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileConfig {
     database_url: Option<String>,
     mode: Option<String>,
@@ -262,6 +263,16 @@ impl Config {
         if self.allowed_hosts.is_empty() {
             bail!("at least one allowed HTTP host is required");
         }
+        if self.allowed_hosts.iter().any(|host| host.trim().is_empty()) {
+            bail!("allowed HTTP hosts must not contain empty entries");
+        }
+        if self
+            .allowed_origins
+            .iter()
+            .any(|origin| origin.trim().is_empty())
+        {
+            bail!("allowed HTTP origins must not contain empty entries");
+        }
         if self.max_rows == 0 || self.max_rows > 100_000 {
             bail!("max rows must be between 1 and 100000");
         }
@@ -280,6 +291,9 @@ impl Config {
         if self.rate_limit_per_minute == 0 || self.rate_limit_per_minute > 1_000_000 {
             bail!("HTTP rate limit must be between 1 and 1000000 per minute");
         }
+        if self.write_approval_ttl_secs == 0 || self.write_approval_ttl_secs > 2_592_000 {
+            bail!("write approval TTL must be between 1 and 2592000 seconds");
+        }
         if self.write_enabled {
             if self.mode != OperatingMode::ControlledWrite {
                 bail!("write_enabled requires controlled-write mode");
@@ -293,6 +307,15 @@ impl Config {
         }
         if self.tls_cert.is_some() != self.tls_key.is_some() {
             bail!("TLS certificate and key must be configured together");
+        }
+        if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
+            for (label, path) in [("TLS certificate", cert), ("TLS private key", key)] {
+                let metadata = std::fs::metadata(path)
+                    .with_context(|| format!("{label} file is not readable: {}", path.display()))?;
+                if !metadata.is_file() {
+                    bail!("{label} path is not a regular file: {}", path.display());
+                }
+            }
         }
         if !self.bind.ip().is_loopback() && self.tls_cert.is_none() {
             bail!("non-loopback HTTP requires direct TLS certificate/key configuration");
@@ -466,3 +489,7 @@ fn load_file(path: &Path) -> Result<FileConfig> {
 }
 
 pub type SharedConfig = Arc<Config>;
+
+#[cfg(test)]
+#[path = "tests/config.rs"]
+mod tests;

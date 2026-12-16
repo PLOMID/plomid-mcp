@@ -1,14 +1,66 @@
 ---
 title: "Operations"
-description: "Logging, health, metrics, shutdown, and resource controls."
+description: "Logging, health, metrics, security headers, shutdown, and resource controls."
 ---
 
-Logs are structured JSON on STDERR. Request spans contain generated IDs and
-bounded method/path context; authorization headers, passwords, SQL parameters,
-rows, tenants, subjects, and connection URLs are excluded. `/healthz` means
-the process is alive. `/readyz` returns ready only after a two-second bounded
-current database health check. `/metrics` exposes aggregate counters only.
+# Operations
 
-HTTP body, query concurrency, connection pool, row, result-byte, timeout, rate,
-and active-request limits are configured server-side. Shutdown responds to
-SIGINT and drains the HTTP server through its graceful-shutdown path.
+## Logging
+
+Diagnostics are written to STDERR. On an interactive terminal, logs use a
+compact human-readable format with ecosystem colors unless `NO_COLOR` is set.
+When STDERR is redirected or captured by a service manager/container, logs are
+structured JSON without ANSI colors.
+
+Request spans contain generated IDs and method/path context only;
+authorization headers, passwords, SQL parameters/text, rows, tenants, subjects,
+and connection URLs are excluded. The `rmcp` log target is disabled to avoid
+client-controlled peer data appearing in logs.
+
+## Health and readiness
+
+- `GET /healthz` returns `200 ok\n` while the process is alive; it does not
+  query the database.
+- `GET /readyz` performs a bounded (2-second) live database health check:
+  `200 ready\n` when connected, `503 database unavailable\n` otherwise.
+- `plomid-mcp doctor` performs the same live connectivity check from the CLI,
+  prints JSON (`configuration`, `database_status`, `server_version`), and
+  exits non-zero when the database is unavailable.
+
+## Metrics
+
+`GET /metrics` returns Prometheus-style aggregate counters/gauges without
+high-cardinality or sensitive labels:
+
+| Metric | Meaning |
+|---|---|
+| `plomid_http_requests_total` | Total HTTP requests observed |
+| `plomid_http_responses_4xx_total` | Responses with 4xx status |
+| `plomid_http_responses_5xx_total` | Responses with 5xx status |
+| `plomid_http_active_requests` | In-flight requests gauge |
+| `plomid_http_auth_failures_total` | Missing/invalid authentication failures |
+| `plomid_http_request_duration_ms_total` | Aggregate request duration in milliseconds |
+
+`/healthz`, `/readyz`, and `/metrics` are not protected by bearer auth; restrict
+them at the network or reverse-proxy boundary when needed. Every HTTP response
+includes `x-content-type-options: nosniff`, `x-frame-options: DENY`, and
+`referrer-policy: no-referrer`.
+
+## Resource controls
+
+- HTTP body size (default 4 MiB), HTTP active concurrency (default 64),
+  per-subject rate limit (default 600/minute), authentication scopes.
+- Database pool size (default 16) and query concurrency (default 16).
+- Per-query timeout, row limit, SQL/parameter size, and encoded result bytes.
+- STDIO messages are bounded to 4 MiB per newline-delimited frame.
+- Failed resets, read/health timeouts, and failed/uncertain writes discard
+  database connections instead of recycling them.
+
+## Shutdown
+
+HTTP servers handle `SIGINT` and `SIGTERM` and drain through graceful shutdown
+(up to a 30-second drain window for the TLS listener). STDIO exits when the
+client closes the input stream. For deployment patterns, TLS configuration,
+service-manager/container examples, and upgrades, see
+[Deployment guide](/operations/deployment) and
+[Runbooks](/operations/runbooks).

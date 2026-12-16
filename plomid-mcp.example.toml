@@ -14,6 +14,7 @@ max_concurrent_queries = 16
 http_concurrency = 64
 rate_limit_per_minute = 600
 write_enabled = false
+# Idempotency reservation lifetime; valid range 1-2592000 seconds.
 write_approval_ttl_secs = 300
 
 # Remote HTTP authentication is required automatically for non-loopback binds.
