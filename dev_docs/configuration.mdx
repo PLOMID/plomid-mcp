@@ -38,6 +38,8 @@ typos and unsupported keys fail startup rather than being silently ignored.
 | `max_concurrent_queries` | `--max-concurrent-queries` / `PLOMID_MCP_MAX_CONCURRENT_QUERIES` | 16 | 1–256 |
 | `http_concurrency` | `--http-concurrency` / `PLOMID_MCP_HTTP_CONCURRENCY` | 64 | 1–4,096 |
 | `rate_limit_per_minute` | `--rate-limit-per-minute` / `PLOMID_MCP_RATE_LIMIT_PER_MINUTE` | 600 | 1–1,000,000 per principal per 60s window |
+| `http_header_read_timeout_secs` | `--http-header-read-timeout-secs` / `PLOMID_MCP_HTTP_HEADER_READ_TIMEOUT_SECS` | 10 | 1–300 seconds; applied to the hyper HTTP/1 header-read timer on both listeners |
+| `max_sessions` | `--max-sessions` / `PLOMID_MCP_MAX_SESSIONS` | 1,024 | 1–100,000 concurrent Streamable HTTP sessions |
 | `write_enabled` | `--write-enabled` / `PLOMID_MCP_WRITE_ENABLED` | `false` | requires controlled-write mode and approval digest |
 | `write_approval_token_sha256` | `--write-approval-token-sha256` / `PLOMID_MCP_WRITE_APPROVAL_TOKEN_SHA256` | unset | 64 hex characters |
 | `write_approval_ttl_secs` | `--write-approval-ttl-secs` / `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` | 300 | 1–2,592,000 seconds |

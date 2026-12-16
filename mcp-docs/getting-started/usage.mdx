@@ -225,6 +225,7 @@ The idempotency reservation is in-process and expires after
 - Database failures return a stable, redacted `BACKEND_UNAVAILABLE` error.
   Raw backend messages, SQL text, credentials, and rows are not returned in
   error payloads.
-- Rate or concurrency limits return `429`.
+- Rate or concurrency limits return `429` with `Retry-After`; new sessions beyond
+  `max_sessions` return `503` with `Retry-After`.
 
 See [Error model](/tools/errors) for retry guidance and status codes.

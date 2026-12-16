@@ -16,7 +16,8 @@ description: "Resolve common installation, initialization, auth, database, and p
 | HTTP 401 | Supply an Authorization `Bearer <token>` header when auth is required |
 | HTTP 403 | Check bearer digest, Host/Origin allowlists, and scopes |
 | HTTP 413 | Request body exceeds `max_request_body_bytes` (default 4 MiB) |
-| HTTP 429 | Per-subject rate limit or HTTP concurrency limit exceeded; back off |
+| HTTP 429 | Per-subject rate limit or HTTP concurrency limit exceeded; honor the `Retry-After` header |
+| HTTP 503 on `/mcp` initialize | Live session cap (`max_sessions`, default 1,024) reached; honor `Retry-After` or close idle sessions |
 | HTTP 404 on similar path | Use exactly `/mcp` (or `/mcp/*`); `/mcp-invalid` is not an MCP route |
 | `BACKEND_UNAVAILABLE` | Backend error details are intentionally redacted; check `/readyz`, server logs, PLOMID health/grants |
 | `WRITE_OUTCOME_UNCERTAIN` | Commit status unknown after write timeout/disconnect; verify application state with a safe read before retrying with a new idempotency key |

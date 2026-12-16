@@ -25,6 +25,13 @@ serde_json = "1.0"
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 
+[profile.release]
+# Optimize the shipped binary: thin LTO keeps build times reasonable while
+# removing cross-crate indirection, and stripping symbols shrinks the artifact
+# distributed in release archives.
+lto = "thin"
+strip = "symbols"
+
 [lints.rust]
 unsafe_code = "forbid"
 

@@ -26,6 +26,8 @@ fn config(database_url: Option<SecretUrl>) -> Config {
         auth: AuthPolicy::from_file(Default::default(), false).unwrap(),
         http_concurrency: 64,
         rate_limit_per_minute: 600,
+        http_header_read_timeout_secs: 10,
+        max_sessions: 1_024,
         write_enabled: false,
         write_approval_token_sha256: None,
         write_approval_ttl_secs: 300,

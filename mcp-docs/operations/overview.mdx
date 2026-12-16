@@ -39,7 +39,11 @@ high-cardinality or sensitive labels:
 | `plomid_http_responses_5xx_total` | Responses with 5xx status |
 | `plomid_http_active_requests` | In-flight requests gauge |
 | `plomid_http_auth_failures_total` | Missing/invalid authentication failures |
-| `plomid_http_request_duration_ms_total` | Aggregate request duration in milliseconds |
+| `plomid_http_rate_limited_total` | Requests rejected by the per-subject rate window |
+| `plomid_http_concurrency_rejected_total` | Requests rejected by the HTTP concurrency limit |
+| `plomid_http_session_rejected_total` | New-session requests rejected by the session cap |
+| `plomid_http_sessions` | Live Streamable HTTP sessions held in memory |
+| `plomid_http_request_duration_ms` | Request duration histogram (`_bucket`, `_sum`, `_count`) for latency percentiles |
 
 `/healthz`, `/readyz`, and `/metrics` are not protected by bearer auth; restrict
 them at the network or reverse-proxy boundary when needed. Every HTTP response
@@ -49,7 +53,10 @@ includes `x-content-type-options: nosniff`, `x-frame-options: DENY`, and
 ## Resource controls
 
 - HTTP body size (default 4 MiB), HTTP active concurrency (default 64),
-  per-subject rate limit (default 600/minute), authentication scopes.
+  per-subject rate limit (default 600/minute), live session cap (default 1,024),
+  HTTP/1 header-read timeout (default 10 seconds), authentication scopes.
+- Rate/concurrency/session rejection responses carry `Retry-After` (60, 1, and
+  5 seconds respectively) so clients can back off deterministically.
 - Database pool size (default 16) and query concurrency (default 16).
 - Per-query timeout, row limit, SQL/parameter size, and encoded result bytes.
 - STDIO messages are bounded to 4 MiB per newline-delimited frame.
@@ -59,8 +66,8 @@ includes `x-content-type-options: nosniff`, `x-frame-options: DENY`, and
 ## Shutdown
 
 HTTP servers handle `SIGINT` and `SIGTERM` and drain through graceful shutdown
-(up to a 30-second drain window for the TLS listener). STDIO exits when the
-client closes the input stream. For deployment patterns, TLS configuration,
+with a 30-second drain window on both the plain and TLS listeners. STDIO exits
+when the client closes the input stream. For deployment patterns, TLS configuration,
 service-manager/container examples, and upgrades, see
 [Deployment guide](/operations/deployment) and
 [Runbooks](/operations/runbooks).

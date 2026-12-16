@@ -1336,6 +1336,7 @@ dependencies = [
  "chrono",
  "clap",
  "deadpool-postgres",
+ "hyper-util",
  "plomid-security",
  "rmcp",
  "rustls",

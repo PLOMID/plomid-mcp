@@ -279,6 +279,8 @@ values override TOML. `--config` / `PLOMID_MCP_CONFIG` selects a file.
 | `max_concurrent_queries` | `PLOMID_MCP_MAX_CONCURRENT_QUERIES` / `--max-concurrent-queries` | 16 | Valid 1–256. |
 | `http_concurrency` | `PLOMID_MCP_HTTP_CONCURRENCY` / `--http-concurrency` | 64 | Valid 1–4,096. |
 | `rate_limit_per_minute` | `PLOMID_MCP_RATE_LIMIT_PER_MINUTE` / `--rate-limit-per-minute` | 600 | Valid 1–1,000,000 requests per principal/minute. |
+| `http_header_read_timeout_secs` | `PLOMID_MCP_HTTP_HEADER_READ_TIMEOUT_SECS` / `--http-header-read-timeout-secs` | 10 | Valid 1–300; drops HTTP/1 clients that stall before sending headers. |
+| `max_sessions` | `PLOMID_MCP_MAX_SESSIONS` / `--max-sessions` | 1,024 | Valid 1–100,000 concurrent Streamable HTTP sessions; overflow returns `503` with `Retry-After`. |
 | `write_enabled` | `PLOMID_MCP_WRITE_ENABLED` / `--write-enabled` | `false` | Requires controlled-write mode and approval digest. |
 | `write_approval_token_sha256` | `PLOMID_MCP_WRITE_APPROVAL_TOKEN_SHA256` / `--write-approval-token-sha256` | Unset | SHA-256 digest; never raw token. |
 | `write_approval_ttl_secs` | `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` / `--write-approval-ttl-secs` | 300 | Idempotency-key reservation lifetime; valid 1–2,592,000 seconds. |
@@ -396,7 +398,8 @@ set `PLOMID_MCP_CONFIG`, configure auth and Host/Origin policy, and launch
 runtime, never into the image.
 
 `/healthz` is process liveness; `/readyz` checks database connectivity and
-returns 503 when unavailable; `/metrics` exposes process counters. Bearer auth
+returns 503 when unavailable; `/metrics` exposes Prometheus counters, a request
+duration histogram, and the live session gauge. Bearer auth
 protects `/mcp`, not health or metrics: restrict those endpoints at the network
 boundary. `docker stop` requests graceful shutdown.
 
@@ -468,7 +471,8 @@ and internal links.
 | TLS chain/name failure | Trust the CA with `SSL_CERT_FILE`; connect with a name in the certificate SAN. Never disable verification. |
 | HTTP 401 | Supply a configured bearer token. |
 | HTTP 403 | Check token digest, Host/Origin allowlists, scope, and schema allowlist. |
-| HTTP 429 | Per-subject rate limit or HTTP concurrency limit exceeded; back off. |
+| HTTP 429 | Per-subject rate limit or HTTP concurrency limit exceeded; back off per `Retry-After`. |
+| HTTP 503 on `/mcp` initialize | Live session cap (`max_sessions`, default 1,024) reached; retry after `Retry-After` or close idle sessions. |
 | `BACKEND_UNAVAILABLE` | Inspect protected diagnostics; raw backend details are hidden intentionally. |
 | `WRITE_OUTCOME_UNCERTAIN` | Verify database state with a safe read before retrying with a new idempotency key. |
 | SQL policy rejection | Check mode, statement class, schema scope, parameters, NUL bytes, and documented limits. |

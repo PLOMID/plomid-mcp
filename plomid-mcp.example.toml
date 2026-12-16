@@ -13,6 +13,10 @@ pool_size = 16
 max_concurrent_queries = 16
 http_concurrency = 64
 rate_limit_per_minute = 600
+# Drop HTTP/1 connections that stall before sending complete headers.
+http_header_read_timeout_secs = 10
+# Cap on concurrently retained Streamable HTTP sessions.
+max_sessions = 1024
 write_enabled = false
 # Idempotency reservation lifetime; valid range 1-2592000 seconds.
 write_approval_ttl_secs = 300

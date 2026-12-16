@@ -60,8 +60,9 @@ Arc<dyn PlomidDatabase>
 - `mcp:read` guards status/capabilities, `sql:read` query/explain,
   `schema:read` metadata, `sql:write` controlled writes.
 - Per-subject 60-second rate windows and `http_concurrency` semaphore reject
-  overflow with `429`; body limit returns `413`; auth failures return
-  `401`/`403`; similar paths like `/mcp-invalid` return `404`.
+  overflow with `429` and `Retry-After`; new sessions beyond `max_sessions`
+  return `503` with `Retry-After`; body limit returns `413`; auth failures
+  return `401`/`403`; similar paths like `/mcp-invalid` return `404`.
 - Every response gets `x-content-type-options: nosniff`,
   `x-frame-options: DENY`, `referrer-policy: no-referrer`.
 - `/healthz`, `/readyz`, `/metrics` are unauthenticated probes/metrics and

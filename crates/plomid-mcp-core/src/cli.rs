@@ -107,6 +107,14 @@ pub struct SettingsArgs {
     #[arg(global = true, long, env = "PLOMID_MCP_RATE_LIMIT_PER_MINUTE")]
     pub rate_limit_per_minute: Option<u32>,
 
+    /// Maximum time to receive HTTP/1 request headers before the connection is dropped.
+    #[arg(global = true, long, env = "PLOMID_MCP_HTTP_HEADER_READ_TIMEOUT_SECS")]
+    pub http_header_read_timeout_secs: Option<u64>,
+
+    /// Maximum concurrent Streamable HTTP sessions held in memory.
+    #[arg(global = true, long, env = "PLOMID_MCP_MAX_SESSIONS")]
+    pub max_sessions: Option<usize>,
+
     /// Enable explicitly authorized controlled writes.
     #[arg(global = true, long, env = "PLOMID_MCP_WRITE_ENABLED")]
     pub write_enabled: Option<bool>,

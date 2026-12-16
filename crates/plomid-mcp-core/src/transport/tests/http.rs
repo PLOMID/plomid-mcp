@@ -10,17 +10,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use plomid_security::{AuthFileConfig, AuthPolicy, AuthTokenConfig};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+use super::{
+    ActiveRequestGuard, HttpMetrics, is_mcp_path, serve, session_capacity_exhausted,
+    starts_new_session, with_retry_after,
 };
-
-use super::{ActiveRequestGuard, HttpMetrics, is_mcp_path, serve};
 use crate::{
     config::{Config, OperatingMode, SecretUrl},
     database::UnconfiguredDatabase,
     mcp::McpServer,
+};
+use axum::http::{Method, StatusCode};
+use plomid_security::{AuthFileConfig, AuthPolicy, AuthTokenConfig};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
 };
 
 const SECRET_DIGEST: &str = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
@@ -35,7 +38,51 @@ fn active_request_metrics_are_released_when_guard_is_dropped() {
     };
     drop(guard);
     assert_eq!(metrics.active_requests.load(Ordering::Relaxed), 0);
-    assert!(metrics.request_duration_ms_total.load(Ordering::Relaxed) < 1000);
+    assert_eq!(metrics.duration_count.load(Ordering::Relaxed), 1);
+    assert!(metrics.duration_ms_sum.load(Ordering::Relaxed) < 1_000);
+}
+
+#[test]
+fn duration_histogram_renders_cumulative_buckets_and_infinity() {
+    let metrics = HttpMetrics::default();
+    metrics.record_duration(Duration::from_millis(3));
+    metrics.record_duration(Duration::from_millis(120));
+    metrics.record_duration(Duration::from_millis(45_000));
+    let rendered = metrics.render(2);
+    assert!(metrics.duration_count.load(Ordering::Relaxed) == 3);
+    assert!(rendered.contains("plomid_http_request_duration_ms_bucket{le=\"5\"} 1"));
+    assert!(rendered.contains("plomid_http_request_duration_ms_bucket{le=\"250\"} 2"));
+    assert!(rendered.contains("plomid_http_request_duration_ms_bucket{le=\"+Inf\"} 3"));
+    assert!(rendered.contains("plomid_http_request_duration_ms_count 3"));
+    assert!(rendered.contains("plomid_http_sessions 2"));
+    assert!(rendered.contains("plomid_http_rate_limited_total 0"));
+}
+
+#[test]
+fn only_session_creating_posts_are_counted_against_the_session_cap() {
+    assert!(starts_new_session(&Method::POST, "/mcp", false));
+    assert!(!starts_new_session(&Method::POST, "/mcp", true));
+    assert!(!starts_new_session(&Method::GET, "/mcp", false));
+    assert!(!starts_new_session(&Method::POST, "/healthz", false));
+    assert!(session_capacity_exhausted(4, 4));
+    assert!(!session_capacity_exhausted(3, 4));
+}
+
+#[test]
+fn session_capacity_rejection_returns_503_with_retry_after() {
+    let response = with_retry_after(
+        StatusCode::SERVICE_UNAVAILABLE,
+        5,
+        "session capacity exhausted\n",
+    );
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
 }
 
 #[test]
@@ -76,6 +123,8 @@ fn http_config(port: u16) -> Config {
         .expect("auth policy"),
         http_concurrency: 8,
         rate_limit_per_minute: 60,
+        http_header_read_timeout_secs: 10,
+        max_sessions: 8,
         write_enabled: false,
         write_approval_token_sha256: None,
         write_approval_ttl_secs: 300,
@@ -185,6 +234,32 @@ async fn http_transport_serves_probes_metrics_headers_and_auth_failures() {
     assert!((400..500).contains(&status), "unexpected status {status}");
     let (status, _, _) = request(address, "POST", "/mcp-invalid", &[], "{}").await;
     assert_eq!(status, 404);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn rate_limited_requests_return_retry_after() {
+    let port = pick_loopback_port();
+    let mut config = http_config(port);
+    config.rate_limit_per_minute = 1;
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let server = McpServer::with_database(config.clone(), Arc::new(UnconfiguredDatabase::new()))
+        .expect("server");
+    let task = tokio::spawn(async move { serve(server, &config).await });
+    wait_for_health(address).await;
+
+    let auth = [("Authorization", "Bearer secret")];
+    let (first, _, _) = request(address, "POST", "/mcp", &auth, "not-json").await;
+    assert!((400..500).contains(&first), "unexpected status {first}");
+    let (second, headers, _) = request(address, "POST", "/mcp", &auth, "not-json").await;
+    assert_eq!(second, 429);
+    assert!(
+        headers.to_ascii_lowercase().contains("retry-after: 60"),
+        "missing Retry-After header: {headers}"
+    );
+    let (_, _, metrics) = request(address, "GET", "/metrics", &[], "").await;
+    assert!(metrics.contains("plomid_http_rate_limited_total 1"));
 
     task.abort();
 }

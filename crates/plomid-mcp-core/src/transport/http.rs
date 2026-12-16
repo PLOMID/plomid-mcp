@@ -26,7 +26,7 @@ use axum::{
     Router,
     body::Body,
     extract::State,
-    http::{HeaderName, HeaderValue, Request, StatusCode},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::get,
@@ -36,12 +36,19 @@ use rmcp::transport::{
     StreamableHttpServerConfig, StreamableHttpService,
     streamable_http_server::session::local::LocalSessionManager,
 };
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{config::Config, database::PlomidDatabase, mcp::McpServer};
+
+/// Header carrying the MCP session identifier.
+const SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// Upper bound (milliseconds) of each request-duration histogram bucket.
+const DURATION_BUCKETS_MS: [u64; 12] = [
+    5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000,
+];
 
 /// Start the production HTTP transport. Remote binds require TLS and
 /// configured bearer identities; local binds retain the safe loopback default.
@@ -59,16 +66,16 @@ pub async fn serve(server: McpServer, config: &Config) -> Result<()> {
         .with_max_request_body_bytes(config.max_request_body_bytes)
         .with_cancellation_token(cancellation.clone());
     let database = server.database.clone();
-    let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        Arc::new(LocalSessionManager::default()),
-        http_config,
-    );
+    let sessions = Arc::new(LocalSessionManager::default());
+    let service =
+        StreamableHttpService::new(move || Ok(server.clone()), sessions.clone(), http_config);
     let http_state = Arc::new(HttpState {
         auth: config.auth.clone(),
         concurrency: Semaphore::new(config.http_concurrency),
         rate: Mutex::new(HashMap::new()),
         rate_limit_per_minute: config.rate_limit_per_minute,
+        max_sessions: config.max_sessions,
+        sessions: sessions.clone(),
         metrics: Arc::new(HttpMetrics::default()),
     });
     let app = Router::new()
@@ -79,35 +86,50 @@ pub async fn serve(server: McpServer, config: &Config) -> Result<()> {
         .layer(from_fn_with_state(http_state.clone(), authenticate))
         .layer(from_fn_with_state(http_state.clone(), observe))
         .with_state(http_state);
+    let header_timeout = Duration::from_secs(config.http_header_read_timeout_secs);
     if let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) {
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
         let handle = axum_server::Handle::new();
+        let mut listener = axum_server::bind_rustls(config.bind, tls);
+        listener
+            .http_builder()
+            .http1()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(header_timeout);
         let listening_handle = handle.clone();
         let shutdown_handle = handle.clone();
         tokio::spawn(async move {
             shutdown(cancellation).await;
             shutdown_handle.graceful_shutdown(Some(Duration::from_secs(30)));
         });
-        let server_task = tokio::spawn(
-            axum_server::bind_rustls(config.bind, tls)
-                .handle(handle)
-                .serve(app.into_make_service()),
-        );
+        let server_task = tokio::spawn(listener.handle(handle).serve(app.into_make_service()));
         if let Some(address) = listening_handle.listening().await {
             let endpoint = format!("https://{address}/mcp");
-            tracing::info!(address = %address, "Streamable HTTPS MCP server ready");
+            tracing::info!(address = %address, header_timeout_secs = header_timeout.as_secs(), "Streamable HTTPS MCP server ready");
             crate::startup::report_ready("Streamable HTTPS", &endpoint);
         }
         server_task.await.context("HTTPS listener task failed")??;
     } else {
-        let listener = TcpListener::bind(config.bind).await?;
-        let address = listener.local_addr()?;
-        let endpoint = format!("http://{address}/mcp");
-        tracing::info!(address = %address, "Streamable HTTP MCP server ready");
-        crate::startup::report_ready("Streamable HTTP", &endpoint);
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown(cancellation))
-            .await?;
+        let handle = axum_server::Handle::new();
+        let mut listener = axum_server::bind(config.bind);
+        listener
+            .http_builder()
+            .http1()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(header_timeout);
+        let listening_handle = handle.clone();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            shutdown(cancellation).await;
+            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(30)));
+        });
+        let server_task = tokio::spawn(listener.handle(handle).serve(app.into_make_service()));
+        if let Some(address) = listening_handle.listening().await {
+            let endpoint = format!("http://{address}/mcp");
+            tracing::info!(address = %address, header_timeout_secs = header_timeout.as_secs(), "Streamable HTTP MCP server ready");
+            crate::startup::report_ready("Streamable HTTP", &endpoint);
+        }
+        server_task.await.context("HTTP listener task failed")??;
     }
     Ok(())
 }
@@ -117,17 +139,96 @@ struct HttpState {
     concurrency: Semaphore,
     rate: Mutex<HashMap<String, RateWindow>>,
     rate_limit_per_minute: u32,
+    max_sessions: usize,
+    sessions: Arc<LocalSessionManager>,
     metrics: Arc<HttpMetrics>,
 }
 
-#[derive(Default)]
 struct HttpMetrics {
     requests_total: AtomicU64,
     responses_4xx_total: AtomicU64,
     responses_5xx_total: AtomicU64,
     active_requests: AtomicU64,
     auth_failures_total: AtomicU64,
-    request_duration_ms_total: AtomicU64,
+    rate_limited_total: AtomicU64,
+    concurrency_rejected_total: AtomicU64,
+    session_rejected_total: AtomicU64,
+    duration_buckets: [AtomicU64; DURATION_BUCKETS_MS.len()],
+    duration_ms_sum: AtomicU64,
+    duration_count: AtomicU64,
+}
+
+impl Default for HttpMetrics {
+    fn default() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            responses_4xx_total: AtomicU64::new(0),
+            responses_5xx_total: AtomicU64::new(0),
+            active_requests: AtomicU64::new(0),
+            auth_failures_total: AtomicU64::new(0),
+            rate_limited_total: AtomicU64::new(0),
+            concurrency_rejected_total: AtomicU64::new(0),
+            session_rejected_total: AtomicU64::new(0),
+            duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_ms_sum: AtomicU64::new(0),
+            duration_count: AtomicU64::new(0),
+        }
+    }
+}
+
+impl HttpMetrics {
+    /// Record one request duration into the histogram (non-cumulative buckets).
+    fn record_duration(&self, elapsed: Duration) {
+        let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.duration_ms_sum.fetch_add(millis, Ordering::Relaxed);
+        self.duration_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(index) = DURATION_BUCKETS_MS
+            .iter()
+            .position(|bound| millis <= *bound)
+        {
+            self.duration_buckets[index].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Render Prometheus text format for aggregate HTTP transport metrics.
+    fn render(&self, active_sessions: usize) -> String {
+        let mut body = format!(
+            "# TYPE plomid_http_requests_total counter\nplomid_http_requests_total {}\n\
+             # TYPE plomid_http_responses_4xx_total counter\nplomid_http_responses_4xx_total {}\n\
+             # TYPE plomid_http_responses_5xx_total counter\nplomid_http_responses_5xx_total {}\n\
+             # TYPE plomid_http_active_requests gauge\nplomid_http_active_requests {}\n\
+             # TYPE plomid_http_auth_failures_total counter\nplomid_http_auth_failures_total {}\n\
+             # TYPE plomid_http_rate_limited_total counter\nplomid_http_rate_limited_total {}\n\
+             # TYPE plomid_http_concurrency_rejected_total counter\nplomid_http_concurrency_rejected_total {}\n\
+             # TYPE plomid_http_session_rejected_total counter\nplomid_http_session_rejected_total {}\n\
+             # TYPE plomid_http_sessions gauge\nplomid_http_sessions {}\n\
+             # TYPE plomid_http_request_duration_ms histogram\n",
+            self.requests_total.load(Ordering::Relaxed),
+            self.responses_4xx_total.load(Ordering::Relaxed),
+            self.responses_5xx_total.load(Ordering::Relaxed),
+            self.active_requests.load(Ordering::Relaxed),
+            self.auth_failures_total.load(Ordering::Relaxed),
+            self.rate_limited_total.load(Ordering::Relaxed),
+            self.concurrency_rejected_total.load(Ordering::Relaxed),
+            self.session_rejected_total.load(Ordering::Relaxed),
+            active_sessions,
+        );
+        let mut cumulative = 0u64;
+        for (bound, bucket) in DURATION_BUCKETS_MS.iter().zip(self.duration_buckets.iter()) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            body.push_str(&format!(
+                "plomid_http_request_duration_ms_bucket{{le=\"{bound}\"}} {cumulative}\n"
+            ));
+        }
+        let count = self.duration_count.load(Ordering::Relaxed);
+        body.push_str(&format!(
+            "plomid_http_request_duration_ms_bucket{{le=\"+Inf\"}} {count}\n\
+             plomid_http_request_duration_ms_sum {}\n\
+             plomid_http_request_duration_ms_count {count}\n",
+            self.duration_ms_sum.load(Ordering::Relaxed),
+        ));
+        body
+    }
 }
 
 struct ActiveRequestGuard {
@@ -138,15 +239,35 @@ struct ActiveRequestGuard {
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
         self.metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
-        self.metrics
-            .request_duration_ms_total
-            .fetch_add(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.metrics.record_duration(self.started.elapsed());
     }
 }
 
 struct RateWindow {
     started: Instant,
     requests: u32,
+}
+
+fn with_retry_after(status: StatusCode, retry_after_secs: u64, message: &'static str) -> Response {
+    let mut response = (status, message).into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    response
+}
+
+fn too_many_requests(retry_after_secs: u64, message: &'static str) -> Response {
+    with_retry_after(StatusCode::TOO_MANY_REQUESTS, retry_after_secs, message)
+}
+
+/// New MCP sessions are capped so unauthenticated or abusive clients cannot
+/// exhaust memory with unlimited `initialize` calls.
+fn session_capacity_exhausted(active: usize, max: usize) -> bool {
+    active >= max
+}
+
+fn starts_new_session(method: &Method, path: &str, has_session_header: bool) -> bool {
+    method == Method::POST && is_mcp_path(path) && !has_session_header
 }
 
 async fn authenticate(
@@ -159,21 +280,45 @@ async fn authenticate(
     }
     match state.auth.authenticate(request.headers()) {
         Ok(identity) => {
-            tracing::info!(
+            tracing::debug!(
                 path = %request.uri().path(),
+                method = %request.method(),
                 "authenticated MCP request"
             );
             if !state.allow_rate(&identity.subject).await {
-                return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded\n").into_response();
+                state
+                    .metrics
+                    .rate_limited_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return too_many_requests(60, "rate limit exceeded\n");
+            }
+            if starts_new_session(
+                request.method(),
+                request.uri().path(),
+                request.headers().contains_key(SESSION_ID_HEADER),
+            ) && session_capacity_exhausted(
+                state.sessions.sessions.read().await.len(),
+                state.max_sessions,
+            ) {
+                state
+                    .metrics
+                    .session_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(max_sessions = state.max_sessions, "MCP session cap reached");
+                return with_retry_after(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    5,
+                    "session capacity exhausted\n",
+                );
             }
             let permit = match state.concurrency.try_acquire() {
                 Ok(permit) => permit,
                 Err(_) => {
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "request concurrency limit exceeded\n",
-                    )
-                        .into_response();
+                    state
+                        .metrics
+                        .concurrency_rejected_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return too_many_requests(1, "request concurrency limit exceeded\n");
                 }
             };
             let response = state.auth.scope(identity, next.run(request)).await;
@@ -293,22 +438,13 @@ async fn observe(
 }
 
 async fn metrics(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
-    let m = &state.metrics;
-    let body = format!(
-        "# TYPE plomid_http_requests_total counter\nplomid_http_requests_total {}\n# TYPE plomid_http_responses_4xx_total counter\nplomid_http_responses_4xx_total {}\n# TYPE plomid_http_responses_5xx_total counter\nplomid_http_responses_5xx_total {}\n# TYPE plomid_http_active_requests gauge\nplomid_http_active_requests {}\n# TYPE plomid_http_auth_failures_total counter\nplomid_http_auth_failures_total {}\n# TYPE plomid_http_request_duration_ms_total counter\nplomid_http_request_duration_ms_total {}\n",
-        m.requests_total.load(Ordering::Relaxed),
-        m.responses_4xx_total.load(Ordering::Relaxed),
-        m.responses_5xx_total.load(Ordering::Relaxed),
-        m.active_requests.load(Ordering::Relaxed),
-        m.auth_failures_total.load(Ordering::Relaxed),
-        m.request_duration_ms_total.load(Ordering::Relaxed),
-    );
+    let active_sessions = state.sessions.sessions.read().await.len();
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        body,
+        state.metrics.render(active_sessions),
     )
 }
 

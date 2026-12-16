@@ -91,7 +91,10 @@ description: "Trust boundaries, controls, SQL/transport hardening, redaction, da
 - Host/Origin validation is delegated to rmcp Streamable HTTP configuration
   using configured allowlists (`enforce_origin_validation`).
 - Body limit enforced from `max_request_body_bytes`.
-- Per-subject rate limit and global HTTP concurrency limit return `429`.
+- Per-subject rate limit and global HTTP concurrency limit return `429` with
+  `Retry-After`; new sessions beyond `max_sessions` return `503` with
+  `Retry-After`; stalled HTTP/1 headers are dropped by
+  `http_header_read_timeout_secs`.
 - Security headers added on every response.
 - Non-loopback HTTP requires configured TLS certificate/key; TLS is loaded
   with rustls via `axum_server`.

@@ -12,8 +12,9 @@ plomid-mcp --database-url "$PLOMID_DATABASE_URL" \
 
 Connect to `/mcp` using the standard Streamable HTTP MCP transport. `/healthz`
 is process liveness, `/readyz` performs a bounded current database check, and
-`/metrics` exposes aggregate low-cardinality counters. These three endpoints
-are not behind bearer auth; restrict them at the network boundary if needed.
+`/metrics` exposes low-cardinality counters, a request-duration histogram, and
+the live session gauge. These three endpoints are not behind bearer auth;
+restrict them at the network boundary if needed.
 
 ## Server policy
 
@@ -22,7 +23,12 @@ are not behind bearer auth; restrict them at the network boundary if needed.
   allowlists for `/mcp` and `/mcp/*` paths (`/mcp-invalid` is not treated as an
   MCP path).
 - Request body limit (default 4 MiB), per-subject rate limit (default 600/min),
-  and active request concurrency (default 64); overflow returns `429`.
+  and active request concurrency (default 64). Rate and concurrency overflow
+  return `429` with `Retry-After` (60s and 1s).
+- Live Streamable HTTP sessions are capped by `max_sessions` (default 1,024);
+  new `initialize` requests beyond the cap return `503` with `Retry-After: 5`.
+- HTTP/1 header-read timeout (default 10s) drops clients that stall before
+  completing their request headers.
 - Authentication failures return `401` for missing/malformed authorization and
   `403` for invalid token; credentials are never echoed.
 - Defensive response headers (`nosniff`, frame denial, no-referrer).

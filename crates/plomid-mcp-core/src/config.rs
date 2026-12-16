@@ -39,6 +39,8 @@ pub struct Config {
     pub auth: AuthPolicy,
     pub http_concurrency: usize,
     pub rate_limit_per_minute: u32,
+    pub http_header_read_timeout_secs: u64,
+    pub max_sessions: usize,
     pub write_enabled: bool,
     pub write_approval_token_sha256: Option<String>,
     pub write_approval_ttl_secs: u64,
@@ -75,6 +77,8 @@ struct FileConfig {
     auth: Option<AuthFileConfig>,
     http_concurrency: Option<usize>,
     rate_limit_per_minute: Option<u32>,
+    http_header_read_timeout_secs: Option<u64>,
+    max_sessions: Option<usize>,
     write_enabled: Option<bool>,
     write_approval_token_sha256: Option<String>,
     write_approval_ttl_secs: Option<u64>,
@@ -231,6 +235,16 @@ impl Config {
                 .rate_limit_per_minute
                 .or(file.rate_limit_per_minute)
                 .unwrap_or(600),
+            http_header_read_timeout_secs: cli
+                .settings
+                .http_header_read_timeout_secs
+                .or(file.http_header_read_timeout_secs)
+                .unwrap_or(10),
+            max_sessions: cli
+                .settings
+                .max_sessions
+                .or(file.max_sessions)
+                .unwrap_or(1_024),
             write_enabled: cli
                 .settings
                 .write_enabled
@@ -290,6 +304,12 @@ impl Config {
         }
         if self.rate_limit_per_minute == 0 || self.rate_limit_per_minute > 1_000_000 {
             bail!("HTTP rate limit must be between 1 and 1000000 per minute");
+        }
+        if self.http_header_read_timeout_secs == 0 || self.http_header_read_timeout_secs > 300 {
+            bail!("HTTP header read timeout must be between 1 and 300 seconds");
+        }
+        if self.max_sessions == 0 || self.max_sessions > 100_000 {
+            bail!("maximum HTTP sessions must be between 1 and 100000");
         }
         if self.write_approval_ttl_secs == 0 || self.write_approval_ttl_secs > 2_592_000 {
             bail!("write approval TTL must be between 1 and 2592000 seconds");

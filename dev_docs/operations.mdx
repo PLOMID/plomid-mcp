@@ -49,7 +49,11 @@ low-cardinality values:
 | `plomid_http_responses_5xx_total` | counter | Responses with 5xx status |
 | `plomid_http_active_requests` | gauge | In-flight observed requests (including the current metrics request while being served) |
 | `plomid_http_auth_failures_total` | counter | Missing/invalid auth failures in the middleware |
-| `plomid_http_request_duration_ms_total` | counter | Sum of request durations in milliseconds, added when the active guard drops |
+| `plomid_http_rate_limited_total` | counter | Requests rejected by the per-subject rate window |
+| `plomid_http_concurrency_rejected_total` | counter | Requests rejected by the HTTP concurrency semaphore |
+| `plomid_http_session_rejected_total` | counter | New-session requests rejected by `max_sessions` |
+| `plomid_http_sessions` | gauge | Live Streamable HTTP sessions in the local session manager |
+| `plomid_http_request_duration_ms` | histogram | Request duration in milliseconds with buckets 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, `+Inf`, plus `_sum` and `_count` |
 
 Counter increments use relaxed atomics. The observe middleware also injects
 defensive headers on responses: `x-content-type-options: nosniff`,
@@ -68,13 +72,20 @@ Middleware/resource layers for `/mcp` and `/mcp/*`:
    `/mcp/*`); distinguishes missing/malformed auth (`401`) from unknown token
    (`403`), increments auth failure metric.
 3. **Rate limit:** fixed 60-second window per authenticated subject; stale
-   windows are pruned on each check; overflow returns `429`.
-4. **Concurrency:** non-blocking semaphore permit for `http_concurrency`;
-   overflow returns `429`.
-5. **Identity scope:** wraps the request future with task-local
+   windows are pruned on each check; overflow returns `429` with
+   `Retry-After: 60`.
+4. **Session cap:** a `POST` to an MCP path without `mcp-session-id` (a new
+   session) is rejected with `503` and `Retry-After: 5` when `max_sessions`
+   sessions are already live.
+5. **Concurrency:** non-blocking semaphore permit for `http_concurrency`;
+   overflow returns `429` with `Retry-After: 1`.
+6. **Identity scope:** wraps the request future with task-local
    `RequestIdentity` used by tool authorization and schema policy.
-6. **rmcp transport config:** allowed hosts/origins with origin validation,
+7. **rmcp transport config:** allowed hosts/origins with origin validation,
    JSON response mode, no legacy session mode, max body bytes.
+8. **HTTP/1 header timeout:** both listeners configure the hyper header-read
+   timer with `http_header_read_timeout_secs` (default 10s) so a client that
+   never finishes its headers is dropped.
 
 Oversized bodies are rejected by rmcp as `413`; malformed JSON yields
 `400`/`415`/`422` per transport parsing. Similar paths like `/mcp-invalid` are
@@ -87,7 +98,8 @@ not treated as MCP paths and return `404`.
   120s.
 - Database: pool `pool_size`, query semaphore `max_concurrent_queries`, 5s
   control-operation deadline for health/schema metadata.
-- HTTP: body size, concurrency, per-minute rate, active request accounting.
+- HTTP: body size, concurrency, per-minute rate, header-read timeout, live
+  session cap, active request accounting.
 - STDIO: 4 MiB per newline-delimited message (`MAX_STDIO_MESSAGE_BYTES` in
   `src/main.rs`). Exceeding it causes an `InvalidData` I/O error, process
   shutdown, no non-protocol STDOUT, and no secret-bearing stderr.
@@ -96,11 +108,10 @@ not treated as MCP paths and return `404`.
 
 - **STDIO:** rmcp `serve((LimitedLineReader(stdin), stdout))`; process waits
   for service completion. Client closing STDIN ends the session cleanly.
-- **HTTP:** local bind uses `axum::serve(...).with_graceful_shutdown(shutdown)`;
-  TLS bind uses `axum_server::bind_rustls` with a graceful `Handle` and a
-  30-second drain timeout. `shutdown()` listens for `Ctrl-C` and, on Unix,
-  `SIGTERM`; it logs `shutdown signal received` and cancels the rmcp service
-  cancellation token.
+- **HTTP:** both the plain and TLS listeners use `axum_server` with a graceful
+  `Handle` and a 30-second drain timeout. `shutdown()` listens for `Ctrl-C`
+  and, on Unix, `SIGTERM`; it logs `shutdown signal received` and cancels the
+  rmcp service cancellation token.
 - **Database connections:** pool recycle method is
   `RecyclingMethod::Custom("RESET search_path")`, which both resets
   session-scoped schema fallback state and verifies connection health before
@@ -115,8 +126,9 @@ not treated as MCP paths and return `404`.
   when the database is unavailable; JSON output includes status and server
   version.
 - `/readyz` distinguishes process liveness from database availability.
-- `/metrics` shows aggregate request/error/auth/duration counters without
-  query text or customer data.
+- `/metrics` shows aggregate request/error/auth/limit counters, a request
+  duration histogram, and the live session gauge without query text or
+  customer data.
 - `scripts/validate_package.py` validates release archives and smoke tests.
 - `scripts/upgrade_rollback_qualification.py` validates upgrade/rollback
   preservation with two release archives.

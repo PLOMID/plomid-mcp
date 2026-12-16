@@ -51,10 +51,11 @@ STDERR.
    - legacy session mode disabled,
    - max request body bytes,
    - cancellation token.
-3. Creates `StreamableHttpService` with `LocalSessionManager` and a per-session
-   clone of `McpServer`.
+3. Creates `StreamableHttpService` with an `Arc<LocalSessionManager>` and a
+   per-session clone of `McpServer`; the same `Arc` is retained in `HttpState`
+   so the session gauge and the session cap can read the live map.
 4. Builds `HttpState`: auth policy, semaphore for HTTP concurrency, rate map,
-   rate limit, metrics.
+   rate limit, `max_sessions`, session manager handle, metrics.
 5. Router:
    - `GET /healthz` → `liveness`
    - `GET /readyz` → `readiness(database)`
@@ -70,8 +71,9 @@ STDERR.
 
 - Increments `requests_total`, assigns `request_id = http-<n>`.
 - Increments `active_requests`, creates `ActiveRequestGuard` whose `Drop`
-  decrements active and adds elapsed milliseconds to
-  `request_duration_ms_total`.
+  decrements active and records the elapsed milliseconds into the
+  `plomid_http_request_duration_ms` histogram (non-cumulative bucket array,
+  rendered cumulatively plus `+Inf`, `_sum`, and `_count`).
 - Runs request inside an `info_span!("http_request", request_id, method, path)`.
 - Counts 4xx/5xx status totals on response.
 - Inserts `x-content-type-options: nosniff`, `x-frame-options: DENY`,
@@ -84,9 +86,14 @@ STDERR.
 - `AuthPolicy::authenticate(headers)` distinguishes missing/malformed
   (`AUTH_REQUIRED`) from unknown token (`ACCESS_DENIED`).
 - On success:
-  - logs authenticated path only (no headers/subject),
-  - `allow_rate(subject)` fixed 60s window (`429` over limit),
-  - `concurrency.try_acquire()` (`429` when exhausted),
+  - logs the authenticated method/path at `debug` (no headers/subject),
+  - `allow_rate(subject)` fixed 60s window; over limit returns `429` with
+    `Retry-After: 60` and increments `rate_limited_total`,
+  - session creation (`POST` to an MCP path without an `mcp-session-id`
+    header) is rejected with `503` and `Retry-After: 5` once
+    `max_sessions` live sessions exist, incrementing `session_rejected_total`,
+  - `concurrency.try_acquire()`; exhausted returns `429` with
+    `Retry-After: 1` and increments `concurrency_rejected_total`,
   - wraps `next.run(request)` in `AuthPolicy::scope(identity, ...)` so tools see
     task-local identity/schemas/scopes; permit released after response.
 - On `AUTH_REQUIRED` increments `auth_failures_total`, returns `401`.
@@ -98,12 +105,18 @@ STDERR.
 - `liveness`: `200 ok\n`.
 - `readiness`: `timeout(2s, database.health())`; ready only when connected;
   otherwise `503 database unavailable\n`.
-- `metrics`: Prometheus text; see `dev_docs/operations.mdx` for metric list.
-- TLS path: when both cert/key exist, `RustlsConfig::from_pem_file` loads them;
-  `axum_server::bind_rustls` serves with a `Handle`; a spawned task waits for
+- `metrics`: Prometheus text including the request-duration histogram and the
+  live `plomid_http_sessions` gauge; see `dev_docs/operations.mdx` for the
+  metric list.
+- Both listeners use `axum_server` with a `Handle`, `http_builder().http1()`
+  `TokioTimer` and `header_read_timeout(config.http_header_read_timeout_secs)`
+  so slow-header clients cannot pin connections. A spawned task waits for the
   shutdown signal, logs `shutdown signal received`, cancels the rmcp service
   token, and calls `graceful_shutdown(Some(30s))`.
-- Plain path: binds `TcpListener`, logs endpoint, `axum::serve(...).with_graceful_shutdown`.
+- TLS path: when both cert/key exist, `RustlsConfig::from_pem_file` loads them
+  and `axum_server::bind_rustls` serves the same router.
+- Plain path: `axum_server::bind` serves the same router, so probe, metric,
+  timeout, and shutdown behavior are identical apart from TLS.
 - `wait_for_shutdown_signal` listens for `Ctrl-C` and, on Unix, `SIGTERM`
   (falls back to Ctrl-C if signal registration fails).
 
@@ -111,8 +124,13 @@ STDERR.
 
 `crates/plomid-mcp-core/src/transport/tests/http.rs`:
 
-- unit-style tests for `ActiveRequestGuard` metric release and `is_mcp_path`
+- unit-style tests for `ActiveRequestGuard` metric release, histogram bucket
+  cumulative rendering (`+Inf`, `_sum`, `_count`, session gauge),
+  `starts_new_session`/`session_capacity_exhausted`, and `is_mcp_path`
   matching `/mcp`, `/mcp/`, `/mcp/session` vs `/mcp-invalid`, `/mcpx`;
+- a rate-limit test with `rate_limit_per_minute = 1` asserting the second
+  request returns `429` with `Retry-After: 60` and increments
+  `plomid_http_rate_limited_total`;
 - in-process server test on loopback ephemeral port with auth-required config:
   waits for `/healthz`, checks `/metrics` status/headers/counters, `/readyz`
   503 with unconfigured database, `/mcp` 401 without auth, 403 with bad token,

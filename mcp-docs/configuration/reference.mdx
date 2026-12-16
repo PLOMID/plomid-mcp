@@ -7,10 +7,11 @@ CLI flags override environment variables, which override TOML fields, which
 override defaults. Supported fields are `database_url`, `mode`, `log_level`,
 `bind`, `allowed_hosts`, `allowed_origins`, `max_request_body_bytes`,
 `max_rows`, `max_result_bytes`, `pool_size`, `max_concurrent_queries`,
-`http_concurrency`, `rate_limit_per_minute`, `write_enabled`,
-`write_approval_token_sha256`, `write_approval_ttl_secs`, `tls_cert`, and
-`tls_key`. Environment names use the `PLOMID_MCP_` prefix, with
-`PLOMID_DATABASE_URL` and `RUST_LOG` as documented exceptions.
+`http_concurrency`, `rate_limit_per_minute`, `http_header_read_timeout_secs`,
+`max_sessions`, `write_enabled`, `write_approval_token_sha256`,
+`write_approval_ttl_secs`, `tls_cert`, and `tls_key`. Environment names use
+the `PLOMID_MCP_` prefix, with `PLOMID_DATABASE_URL` and `RUST_LOG` as
+documented exceptions.
 
 | Setting | Default | Validation |
 |---|---:|---|
@@ -26,6 +27,8 @@ override defaults. Supported fields are `database_url`, `mode`, `log_level`,
 | `max_concurrent_queries` | 16 | 1–256 |
 | `http_concurrency` | 64 | 1–4,096 |
 | `rate_limit_per_minute` | 600 | 1–1,000,000 |
+| `http_header_read_timeout_secs` | 10 | 1–300; HTTP/1 requests that stall before completing headers are dropped |
+| `max_sessions` | 1,024 | 1–100,000; new `initialize` requests beyond the cap return `503` with `Retry-After` |
 | `write_enabled` | false | requires controlled-write and digest |
 | `write_approval_token_sha256` | unset | 64 hexadecimal SHA-256 digits when writes are enabled |
 | `write_approval_ttl_secs` | 300 | 1–2,592,000 seconds; in-process idempotency expiry |
@@ -50,6 +53,8 @@ The server options and their environment variable names are:
 | `--max-concurrent-queries` | `PLOMID_MCP_MAX_CONCURRENT_QUERIES` | `max_concurrent_queries` |
 | `--http-concurrency` | `PLOMID_MCP_HTTP_CONCURRENCY` | `http_concurrency` |
 | `--rate-limit-per-minute` | `PLOMID_MCP_RATE_LIMIT_PER_MINUTE` | `rate_limit_per_minute` |
+| `--http-header-read-timeout-secs` | `PLOMID_MCP_HTTP_HEADER_READ_TIMEOUT_SECS` | `http_header_read_timeout_secs` |
+| `--max-sessions` | `PLOMID_MCP_MAX_SESSIONS` | `max_sessions` |
 | `--write-enabled` | `PLOMID_MCP_WRITE_ENABLED` | `write_enabled` |
 | `--write-approval-token-sha256` | `PLOMID_MCP_WRITE_APPROVAL_TOKEN_SHA256` | `write_approval_token_sha256` |
 | `--write-approval-ttl-secs` | `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` | `write_approval_ttl_secs` |

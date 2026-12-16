@@ -29,8 +29,8 @@ is not a durable deduplication store.
 - [ ] Restrict `/healthz`, `/readyz`, and `/metrics` at the network/proxy
       boundary if they should not be reachable by untrusted networks.
 - [ ] Tune `pool_size`, `max_concurrent_queries`, `http_concurrency`,
-      `rate_limit_per_minute`, `max_rows`, and `max_result_bytes` for workload
-      and database capacity.
+      `rate_limit_per_minute`, `max_sessions`, `http_header_read_timeout_secs`,
+      `max_rows`, and `max_result_bytes` for workload and database capacity.
 - [ ] Configure log shipping for STDERR JSON logs with redaction intact.
 
 ## Configuration validation and startup
@@ -107,13 +107,16 @@ WantedBy=multi-user.target
 ```
 
 The server handles `SIGINT` and `SIGTERM` and performs graceful HTTP shutdown
-with a bounded drain window (up to 30 seconds for the TLS listener). STDIO
+with a bounded 30-second drain window on both plain and TLS listeners. STDIO
 mode exits when the client closes the input stream.
 
 ## Container deployment
 
 The repository Dockerfile uses a multi-stage build and runs as non-root UID/GID
-10001. It contains no credentials, PLOMID database, or storage files.
+10001 with `ca-certificates` installed for verified database TLS and
+`NO_COLOR=1` set for clean logs. It contains no credentials, PLOMID database,
+or storage files, and defines no `HEALTHCHECK` because the default command is
+STDIO; probe `/healthz` over HTTP when running the `http` command.
 
 ```bash
 docker build -t plomid-mcp:local .
@@ -134,7 +137,7 @@ container network, not container `localhost`.
 |---|---|
 | `GET /healthz` | Process liveness; returns `200 ok\n` while serving. |
 | `GET /readyz` | Bounded (2s) live database check; `200 ready\n` or `503 database unavailable\n`. |
-| `GET /metrics` | Prometheus-style aggregate HTTP counters and active request gauge. |
+| `GET /metrics` | Prometheus-style HTTP counters, request-duration histogram, active-request and live-session gauges. |
 | STDERR | Human-readable colored logs on terminals; JSON logs when redirected; secrets and request data excluded. |
 
 Set `RUST_LOG`/`--log-level` within reason and `NO_COLOR=1` to disable terminal

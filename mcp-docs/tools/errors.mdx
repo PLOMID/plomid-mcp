@@ -19,7 +19,8 @@ parameters, or returned rows.
 | Missing/insufficient scope in an authenticated request | Tool authorization error or HTTP `403` | Provision the required scope in server auth config. |
 | Database unavailable, query error, or redacted backend failure | `BACKEND_UNAVAILABLE: database operation failed` | Treat as potentially transient. Check server/readiness and retry with bounded backoff only for idempotent reads. |
 | Controlled-write commit timeout/error | `WRITE_OUTCOME_UNCERTAIN: commit status is unknown; verify database state before retrying` | Do not blindly retry. Read application state first; use a new idempotency key only after confirming the write is absent. |
-| HTTP rate/concurrency limit | HTTP `429` | Back off and retry later; respect per-subject rate limits. |
+| HTTP rate/concurrency limit | HTTP `429` with `Retry-After` | Back off for the advertised delay and retry later; respect per-subject rate limits. |
+| HTTP session capacity exhausted | HTTP `503` with `Retry-After: 5` | Close idle sessions or retry after the advertised delay; raise `max_sessions` only within capacity. |
 | HTTP request body too large | HTTP `413` | Reduce payload size or server limit within validated bounds. |
 | HTTP malformed body/content | HTTP `400`/`415`/`422` | Fix content type or JSON. |
 | `/readyz` database unavailable | HTTP `503` with `database unavailable\n` | Process is alive but not ready for database work; check PLOMID connectivity. |
