@@ -22,15 +22,16 @@ description: "Module-local test layout, coverage map, test patterns, smoke/confo
 |---|---|---|
 | `crates/plomid-mcp-core/src/sql/tests/policy.rs` | `sql/mod.rs` | Read families, leading comments, multi-statement/write/DDL rejection, data-modifying CTE, `EXPLAIN` mutations, `SELECT INTO`, lock clauses, E-string/dollar-tag smuggling, parameter/NUL limits, schema relation/function policy, controlled-write DML classification, approval/idempotency guards |
 | `crates/plomid-mcp-core/src/sql/tests/lexer.rs` | `sql/mod.rs` | Compatibility substitution only outside strings/comments/identifiers/dollar bodies, escape-string placeholders, repeated parameters, `$0`/missing/unused/NUL/unterminated rejection, invalid dollar tag handling |
+| `crates/plomid-mcp-core/src/sql/tests/fuzz.rs` | `sql/mod.rs` | Property-style lexer/policy fuzzing over arbitrary SQL and token alphabets plus parameter-substitution inputs; no panics and validated reads remain read-only |
 | `crates/plomid-mcp-core/src/database/tests/plomid.rs` | `database/plomid.rs` | Parameter substitution compatibility, escaping helpers, simple value parsing including non-finite numbers, explicit-transaction table-function classifier |
 | `crates/plomid-mcp-core/src/database/tests/live.rs` | `database/mod.rs` | Opt-in live PLOMID health, parameters, truncation, empty result metadata, invalid SQL, table-function fallback with and without schema scope; opt-in TLS verification |
 | `crates/plomid-mcp-core/src/mcp/tests/tools.rs` | `mcp/tools.rs` | Backend error redaction, uncertain-write distinct error, identifier validation, schema filtering/enforcement under task-local identity, query result envelope/warnings/truncation, backend error mapping |
-| `crates/plomid-mcp-core/src/mcp/tests/server.rs` | `mcp/mod.rs` | Server info/capabilities/instructions, unconfigured health, idempotency reservation duplicate/expiry |
-| `crates/plomid-mcp-core/src/transport/tests/http.rs` | `transport/http.rs` | Metrics guard drop, MCP path matching, in-process HTTP probes/headers/auth 401/403/404/metrics, non-loopback TLS rejection |
+| `crates/plomid-mcp-core/src/mcp/tests/server.rs` | `mcp/mod.rs` | Server info/capabilities/instructions, unconfigured health, durable idempotency duplicate/expiry, per-tool metrics, secret-free audit JSONL |
+| `crates/plomid-mcp-core/src/transport/tests/http.rs` | `transport/http.rs` | Metrics guard drop, MCP path matching, per-tool/pool metric rendering, resumable SSE replay bounds, mTLS client-certificate requirement/fingerprint mapping, in-process HTTP probes/headers/auth 401/403/404/metrics, non-loopback TLS rejection |
 | `crates/plomid-mcp-core/src/transport/tests/limited_stdio.rs` | `transport/limited_stdio.rs` | Per-line limit framing, multiple messages, oversized line rejection, chunk boundary counting |
 | `crates/plomid-mcp-core/src/tests/config.rs` | `config.rs` | URL requirement/redaction/scheme, HTTP limit/host/origin/TTL validation, TLS pair and filesystem validation, unknown TOML keys, CLI precedence, capabilities and write gating |
 | `crates/plomid-mcp-core/src/tests/startup.rs` | `startup.rs` | Secret-free plain ready panel, color palette, bounded ASCII wordmark |
-| `crates/plomid-security/src/tests/auth.rs` | `plomid-security/src/lib.rs` | Required/empty token policy, invalid auth fields, digest authentication, case-insensitive scheme, malformed/missing/unknown token errors, constant-time digest compare, redacted debug, task-local scope authorization |
+| `crates/plomid-security/src/tests/auth.rs` | `plomid-security/src/lib.rs` | Required/empty token policy, invalid auth fields, digest authentication, case-insensitive scheme, malformed/missing/unknown token errors, constant-time digest compare, redacted debug, task-local scope authorization, OIDC JWT verification/rejection cases, mTLS fingerprint authentication |
 | `src/tests/cli.rs` | `src/lib.rs` | Root launcher subcommand parsing, shared settings accepted after subcommands, unknown subcommand rejection, binary name/version and public facade re-exports |
 
 ## Test patterns
@@ -82,6 +83,12 @@ When `PLOMID_MCP_SMOKE_DATABASE_URL` is set, the STDIO/HTTP smoke scripts also
 run a live parameterized query and readiness check.
 
 ## Live qualification
+
+CI runs workspace tests, transport smokes, documentation validation, container
+build/non-root smoke checks, and dependency/SBOM checks. The scheduled
+`live-qualification` workflow runs the read-only endpoint harness when secrets
+are configured and an expanded lexer/policy property-fuzz pass
+(`PROPTEST_CASES=4096`).
 
 ```bash
 export PLOMID_TEST_DATABASE_URL='postgresql://USER:PASSWORD@127.0.0.1:5432/DATABASE'

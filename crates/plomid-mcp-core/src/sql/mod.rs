@@ -24,6 +24,9 @@ pub(crate) use lexer::substitute_parameters;
 pub use policy::{validate_explain, validate_read_only, validate_schema_scope, validate_write};
 
 #[cfg(test)]
+#[path = "tests/fuzz.rs"]
+mod fuzz_tests;
+#[cfg(test)]
 #[path = "tests/lexer.rs"]
 mod lexer_tests;
 #[cfg(test)]

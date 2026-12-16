@@ -27,7 +27,10 @@ crates/plomid-mcp-core/src/
   config.rs                         precedence, validation, capabilities
   startup.rs                        ready panel rendering and logging
   errors.rs                         public error primitives
-  mcp/mod.rs                        McpServer composition, prompt, idempotency
+  audit.rs                          secret-free structured JSONL/tracing audit events
+  metrics.rs                        per-tool call/error/duration registry
+  write_idempotency.rs              durable SHA-256 hashed write reservations
+  mcp/mod.rs                        McpServer composition, prompt, metrics/audit
   mcp/tools.rs                      tool handlers and error/result mapping
   mcp/contracts.rs                  tool request/response JSON schemas
   sql/mod.rs                        policy API exports
@@ -40,8 +43,10 @@ crates/plomid-mcp-core/src/
   database/unconfigured.rs          safe unavailable backend
   transport/mod.rs                  transport module boundary
   transport/limited_stdio.rs        bounded STDIO line reader
-  transport/http.rs                 Axum/rmcp HTTP, auth, metrics, TLS, shutdown
-crates/plomid-security/src/lib.rs    auth policy, digest checks, task-local identity
+  transport/event_store.rs          bounded resumable SSE event store
+  transport/mtls.rs                 client-certificate verification and fingerprinting
+  transport/http.rs                 Axum/rmcp HTTP, auth, metrics, TLS/mTLS, shutdown
+crates/plomid-security/src/lib.rs    bearer/OIDC/mTLS auth, scopes, task-local identity
 ```
 
 ## Test placement policy (important)
@@ -63,6 +68,7 @@ crates/plomid-mcp-core/src/database/tests/plomid.rs
 crates/plomid-mcp-core/src/database/tests/live.rs
 crates/plomid-mcp-core/src/sql/tests/policy.rs
 crates/plomid-mcp-core/src/sql/tests/lexer.rs
+crates/plomid-mcp-core/src/sql/tests/fuzz.rs
 crates/plomid-mcp-core/src/mcp/tests/tools.rs
 crates/plomid-mcp-core/src/mcp/tests/server.rs
 crates/plomid-mcp-core/src/transport/tests/http.rs

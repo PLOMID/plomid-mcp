@@ -68,7 +68,12 @@ try:
         with urllib.request.urlopen(request, timeout=10) as response:
             text = response.read().decode()
             if response.headers.get_content_type() == "text/event-stream":
-                text = next(line[6:] for line in text.splitlines() if line.startswith("data: "))
+                events = [
+                    line[5:].strip()
+                    for line in text.splitlines()
+                    if line.startswith("data:")
+                ]
+                text = next(event for event in reversed(events) if event)
             return json.loads(text)
 
     initialized = rpc(1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "mcp-client-secret-canary", "version": "1"}})

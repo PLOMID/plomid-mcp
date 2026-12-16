@@ -5,6 +5,18 @@ description: "What this release does and does not prove."
 
 Application controls do not replace PLOMID roles, TLS validation, network
 segmentation, secret rotation, or host hardening. A passing unit test does not
-prove absence of vulnerabilities. Live database authentication, cancellation,
-external conformance, independent clients, and cross-platform runtime support
-must be validated in the release environment before enterprise GA.
+prove absence of vulnerabilities; lexer/policy property fuzzing covers invalid
+and adversarial inputs but is not a formal proof.
+
+- Resumable SSE events are bounded in memory per process; replay does not
+  survive restarts or span replicas.
+- Durable write idempotency is a local JSON state file, not a distributed
+  consensus store; use a single writer or a shared state path carefully and
+  protect the state volume. Losing the file weakens deduplication after a
+  restart.
+- The optional audit log is local JSONL output; ship it to append-only,
+  tamper-resistant storage and protect the file. Audit events exclude SQL,
+  parameters, rows, and secrets by design.
+- Live database authentication, cancellation, external conformance, independent
+  clients, and cross-platform runtime support must be validated in the release
+  environment before enterprise GA.

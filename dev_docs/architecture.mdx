@@ -9,7 +9,8 @@ description: "How MCP requests flow through tools, policy, adapter, and database
 MCP client
   ├─ STDIO (stdin/stdout, 4 MiB newline frame bound)
   └─ Streamable HTTP (/mcp, /healthz, /readyz, /metrics)
-        │  observe -> authenticate -> rate -> concurrency -> identity scope
+        │  observe -> authenticate (mTLS/bearer/OIDC) -> rate -> session cap
+        │  -> concurrency -> identity scope; resumable SSE via bounded store
         ▼
 rmcp server (McpServer)
   ├─ tools/list, prompts/list, prompts/get
@@ -17,13 +18,13 @@ rmcp server (McpServer)
   ├─ plomid.schema.* (identifier validation, schema filtering/enforcement)
   ├─ plomid.sql.query / plomid.sql.explain
   └─ plomid.sql.execute (only if controlled-write + write_enabled)
-        │
+        │  audit events + per-tool MetricsRegistry
         ▼
 SQL/schema policy
   ├─ lexer: comments, nested comments, quotes, E-strings, dollar quotes, split
   ├─ one statement; read/explain/session-read classification; AST safety
   ├─ schema allowlist for relations and qualified functions
-  └─ write approval token, idempotency key, DML-only validation
+  └─ write approval token, durable idempotency key, DML-only validation
         │
         ▼
 Arc<dyn PlomidDatabase>
@@ -97,10 +98,13 @@ map to `WRITE_OUTCOME_UNCERTAIN`. Details stay in protected server logs.
 
 ## Controlled writes
 
-`McpServer::claim_write` reserves idempotency keys in memory with a TTL and
-prunes expired entries. Writes run in a transaction and report `committed`;
-timeouts/errors after dispatch can leave outcome uncertain—never retry blindly.
-The reservation is in-process, not durable across restarts.
+`McpServer::claim_write` reserves idempotency keys in a durable JSON store
+(`WriteIdempotencyStore`): keys are hashed with SHA-256, expired entries are
+pruned on each claim, and updates are atomically persisted to
+`write_idempotency_path` (0600 on Unix). Reservations survive restarts, and a
+corrupt or unwritable store fails closed. Writes run in a transaction and
+report `committed`; timeouts/errors after dispatch can leave outcome
+uncertain—never retry blindly.
 
 ## Detailed internals
 

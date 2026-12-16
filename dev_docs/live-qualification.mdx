@@ -88,8 +88,14 @@ Checks initialize, status connectivity, parameterized query, invalid SQL
 rejection, concurrent bounded workload, query timeout and recovery, mid-flight
 disconnect and recovery, and bounded connectivity-failure behavior. Add
 `--token` / `--limited-token` for authenticated HTTP deployments. This harness
-is separate from default workspace tests and must run in the release
-environment when live qualification is required.
+is separate from default workspace tests.
+
+The scheduled `.github/workflows/live-qualification.yml` workflow runs it
+weekly and on manual dispatch when the repository secrets
+`PLOMID_MCP_QUALIFICATION_URL` and `PLOMID_MCP_QUALIFICATION_TOKEN` (plus
+optional `PLOMID_MCP_QUALIFICATION_LIMITED_TOKEN`) are configured; otherwise it
+skips cleanly. The same workflow runs the expanded lexer/policy property-fuzz
+suite with `PROPTEST_CASES=4096` and does not need database secrets.
 
 ## Packaging and upgrade/rollback
 

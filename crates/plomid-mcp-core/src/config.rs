@@ -41,6 +41,12 @@ pub struct Config {
     pub rate_limit_per_minute: u32,
     pub http_header_read_timeout_secs: u64,
     pub max_sessions: usize,
+    pub sse_enabled: bool,
+    pub sse_event_store_capacity: usize,
+    pub sse_event_ttl_secs: u64,
+    pub tls_client_ca: Option<std::path::PathBuf>,
+    pub audit_log_path: Option<std::path::PathBuf>,
+    pub write_idempotency_path: Option<std::path::PathBuf>,
     pub write_enabled: bool,
     pub write_approval_token_sha256: Option<String>,
     pub write_approval_ttl_secs: u64,
@@ -79,6 +85,12 @@ struct FileConfig {
     rate_limit_per_minute: Option<u32>,
     http_header_read_timeout_secs: Option<u64>,
     max_sessions: Option<usize>,
+    sse_enabled: Option<bool>,
+    sse_event_store_capacity: Option<usize>,
+    sse_event_ttl_secs: Option<u64>,
+    tls_client_ca: Option<std::path::PathBuf>,
+    audit_log_path: Option<std::path::PathBuf>,
+    write_idempotency_path: Option<std::path::PathBuf>,
     write_enabled: Option<bool>,
     write_approval_token_sha256: Option<String>,
     write_approval_ttl_secs: Option<u64>,
@@ -245,6 +257,29 @@ impl Config {
                 .max_sessions
                 .or(file.max_sessions)
                 .unwrap_or(1_024),
+            sse_enabled: cli
+                .settings
+                .sse_enabled
+                .or(file.sse_enabled)
+                .unwrap_or(true),
+            sse_event_store_capacity: cli
+                .settings
+                .sse_event_store_capacity
+                .or(file.sse_event_store_capacity)
+                .unwrap_or(4_096),
+            sse_event_ttl_secs: cli
+                .settings
+                .sse_event_ttl_secs
+                .or(file.sse_event_ttl_secs)
+                .unwrap_or(300),
+            tls_client_ca: cli.settings.tls_client_ca.clone().or(file.tls_client_ca),
+            audit_log_path: cli.settings.audit_log_path.clone().or(file.audit_log_path),
+            write_idempotency_path: cli
+                .settings
+                .write_idempotency_path
+                .clone()
+                .or(file.write_idempotency_path)
+                .or_else(default_write_idempotency_path),
             write_enabled: cli
                 .settings
                 .write_enabled
@@ -311,6 +346,25 @@ impl Config {
         if self.max_sessions == 0 || self.max_sessions > 100_000 {
             bail!("maximum HTTP sessions must be between 1 and 100000");
         }
+        if self.sse_event_store_capacity == 0 || self.sse_event_store_capacity > 100_000 {
+            bail!("SSE event store capacity must be between 1 and 100000");
+        }
+        if self.sse_event_ttl_secs == 0 || self.sse_event_ttl_secs > 86_400 {
+            bail!("SSE event TTL must be between 1 and 86400 seconds");
+        }
+        if let Some(path) = &self.audit_log_path
+            && path.is_dir()
+        {
+            bail!("audit log path must not be a directory: {}", path.display());
+        }
+        if let Some(path) = &self.write_idempotency_path
+            && path.is_dir()
+        {
+            bail!(
+                "write idempotency path must not be a directory: {}",
+                path.display()
+            );
+        }
         if self.write_approval_ttl_secs == 0 || self.write_approval_ttl_secs > 2_592_000 {
             bail!("write approval TTL must be between 1 and 2592000 seconds");
         }
@@ -335,6 +389,20 @@ impl Config {
                 if !metadata.is_file() {
                     bail!("{label} path is not a regular file: {}", path.display());
                 }
+            }
+        }
+        if let Some(path) = &self.tls_client_ca {
+            if self.tls_cert.is_none() || self.tls_key.is_none() {
+                bail!("TLS client CA requires TLS certificate and key configuration");
+            }
+            let metadata = std::fs::metadata(path).with_context(|| {
+                format!("TLS client CA file is not readable: {}", path.display())
+            })?;
+            if !metadata.is_file() {
+                bail!(
+                    "TLS client CA path is not a regular file: {}",
+                    path.display()
+                );
             }
         }
         if !self.bind.ip().is_loopback() && self.tls_cert.is_none() {
@@ -491,6 +559,19 @@ fn documented_feature_domains() -> Vec<FeatureDomain> {
 
 fn default_allowed_hosts() -> Vec<String> {
     vec!["localhost".into(), "127.0.0.1".into(), "::1".into()]
+}
+
+fn default_write_idempotency_path() -> Option<std::path::PathBuf> {
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME")
+        && !state.is_empty()
+    {
+        return Some(std::path::PathBuf::from(state).join("plomid-mcp/write-idempotency.json"));
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(home).join(".local/state/plomid-mcp/write-idempotency.json"))
 }
 
 fn default_allowed_origins() -> Vec<String> {

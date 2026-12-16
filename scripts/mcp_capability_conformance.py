@@ -42,7 +42,12 @@ def rpc_payload(request_id: int | None, method: str, params: dict[str, Any] | No
 def response_json(response: urllib.response.addinfourl) -> dict[str, Any]:
     body = response.read().decode()
     if response.headers.get_content_type() == "text/event-stream":
-        body = next(line[6:] for line in body.splitlines() if line.startswith("data: "))
+        events = [
+            line[5:].strip()
+            for line in body.splitlines()
+            if line.startswith("data:")
+        ]
+        body = next(event for event in reversed(events) if event)
     return json.loads(body)
 
 

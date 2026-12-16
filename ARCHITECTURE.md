@@ -16,8 +16,9 @@ MCP client
 PLOMID-MCP application and transport boundary
     |-- CLI/configuration and redaction
     |-- transport::limited_stdio / transport::http
-    |-- HTTP middleware: observe/metrics -> authenticate/scope -> rate -> concurrency
-    |-- MCP tool contracts and policy (rmcp McpServer)
+    |-- HTTP middleware: observe/metrics -> authenticate (mTLS/bearer/OIDC)/scope
+    |   -> rate -> session cap -> concurrency; resumable SSE via bounded store
+    |-- MCP tool contracts and policy (rmcp McpServer), per-tool metrics, audit events
     |-- status/capability services
     `-- Arc<dyn PlomidDatabase>
             |
@@ -41,7 +42,7 @@ route; `/healthz`, `/readyz`, and `/metrics` are probes/aggregates.
    authoritative.
 5. Write operations are advertised only in explicitly enabled controlled-write
    mode and require approval, single DML validation (`INSERT`/`UPDATE`/`DELETE`/
-   `MERGE`), idempotency protection, and schema policy.
+   `MERGE`), durable hashed idempotency protection, and schema policy.
 6. Backend failures map to `BACKEND_UNAVAILABLE`; uncertain write outcomes map
    to `WRITE_OUTCOME_UNCERTAIN` with connection discard.
 7. Every tool response is bounded by server-side limits; HTTP has body,
@@ -60,8 +61,11 @@ route; `/healthz`, `/readyz`, and `/metrics` are probes/aggregates.
 - Configuration: Clap CLI and environment variables, TOML file, CLI precedence;
   unknown TOML fields rejected.
 - Serialization: Serde/Serde JSON and schemars schemas.
-- Authentication: SHA-256 token digests with constant-time comparison and
-  task-local scope/schema identity.
+- Authentication: SHA-256 token digests with constant-time comparison, OIDC
+  JWT verification with periodic JWKS refresh, mTLS client-certificate
+  fingerprint mapping, and task-local scope/schema identity.
+- Observability: Prometheus HTTP/per-tool/pool metrics and secret-free JSONL
+  audit events.
 - Database: `PlomidDatabase` trait; `deadpool-postgres` with rustls and
   `RESET search_path` connection recycling; TLS certificate verification always
   enabled.

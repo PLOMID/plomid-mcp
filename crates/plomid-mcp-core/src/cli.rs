@@ -115,6 +115,30 @@ pub struct SettingsArgs {
     #[arg(global = true, long, env = "PLOMID_MCP_MAX_SESSIONS")]
     pub max_sessions: Option<usize>,
 
+    /// Enable Server-Sent Events streaming (and resumable streams) on Streamable HTTP.
+    #[arg(global = true, long, env = "PLOMID_MCP_SSE_ENABLED")]
+    pub sse_enabled: Option<bool>,
+
+    /// Maximum number of resumable SSE events retained in memory.
+    #[arg(global = true, long, env = "PLOMID_MCP_SSE_EVENT_STORE_CAPACITY")]
+    pub sse_event_store_capacity: Option<usize>,
+
+    /// Retention lifetime of resumable SSE events in seconds.
+    #[arg(global = true, long, env = "PLOMID_MCP_SSE_EVENT_TTL_SECS")]
+    pub sse_event_ttl_secs: Option<u64>,
+
+    /// PEM CA certificate path used to require and verify mTLS client certificates.
+    #[arg(global = true, long, env = "PLOMID_MCP_TLS_CLIENT_CA")]
+    pub tls_client_ca: Option<std::path::PathBuf>,
+
+    /// Append secret-free structured audit events as JSON lines to this file.
+    #[arg(global = true, long, env = "PLOMID_MCP_AUDIT_LOG_PATH")]
+    pub audit_log_path: Option<std::path::PathBuf>,
+
+    /// Durable JSON file storing controlled-write idempotency reservations.
+    #[arg(global = true, long, env = "PLOMID_MCP_WRITE_IDEMPOTENCY_PATH")]
+    pub write_idempotency_path: Option<std::path::PathBuf>,
+
     /// Enable explicitly authorized controlled writes.
     #[arg(global = true, long, env = "PLOMID_MCP_WRITE_ENABLED")]
     pub write_enabled: Option<bool>,

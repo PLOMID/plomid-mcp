@@ -17,17 +17,54 @@ rate_limit_per_minute = 600
 http_header_read_timeout_secs = 10
 # Cap on concurrently retained Streamable HTTP sessions.
 max_sessions = 1024
+# Enable SSE streaming/resumability and bound the retained replay buffer.
+sse_enabled = true
+sse_event_store_capacity = 4096
+sse_event_ttl_secs = 300
+# Optional: append secret-free structured audit events as JSON lines.
+# audit_log_path = "/var/log/plomid-mcp/audit.jsonl"
+# Optional: durable controlled-write idempotency reservations. Defaults to
+# $XDG_STATE_HOME/plomid-mcp/write-idempotency.json or
+# ~/.local/state/plomid-mcp/write-idempotency.json.
+# write_idempotency_path = "/var/lib/plomid-mcp/write-idempotency.json"
 write_enabled = false
 # Idempotency reservation lifetime; valid range 1-2592000 seconds.
 write_approval_ttl_secs = 300
+# Direct TLS for HTTP. Configure both together; non-loopback binds require TLS.
+# tls_cert = "/etc/plomid-mcp/tls/server.crt"
+# tls_key = "/etc/plomid-mcp/tls/server.key"
+# Require and verify client certificates against this CA bundle (mTLS).
+# Map verified certificate SHA-256 fingerprints in [[auth.mtls_clients]].
+# tls_client_ca = "/etc/plomid-mcp/tls/client-ca.pem"
 
 # Remote HTTP authentication is required automatically for non-loopback binds.
 # Store only SHA-256 token digests, never bearer tokens themselves.
 # [auth]
 # required = true
+#
 # [[auth.tokens]]
 # token_sha256 = "64-character-sha256-token-digest"
 # subject = "service-agent"
 # tenant = "tenant-a"
 # scopes = ["mcp:read", "sql:read", "schema:read"]
 # schemas = ["public"]
+#
+# [[auth.mtls_clients]]
+# cert_sha256 = "64-character-sha256-client-certificate-fingerprint"
+# subject = "mtls-agent"
+# tenant = "tenant-a"
+# scopes = ["mcp:read", "sql:read", "schema:read"]
+# schemas = ["public"]
+#
+# [auth.oidc]
+# issuer = "https://issuer.example.internal"
+# audience = "plomid-mcp"
+# jwks_url = "https://issuer.example.internal/.well-known/jwks.json"
+# # Or use a local JWKS file instead of jwks_url:
+# # jwks_path = "/etc/plomid-mcp/oidc-jwks.json"
+# algorithms = ["RS256"]
+# required_scopes = ["mcp:read"]
+# scope_claim = "scope"
+# schemas_claim = "schemas"
+# tenant_claim = "tenant"
+# jwks_refresh_secs = 300

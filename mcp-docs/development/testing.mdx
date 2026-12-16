@@ -23,16 +23,21 @@ Current workspace coverage includes:
   error classification; live tests are opt-in and ignored by default.
 - MCP tests: redacted backend and uncertain-write errors, identifier
   validation, schema filtering/enforcement, query result envelopes, server
-  info/instructions, idempotency reservation/expiry.
+  info/instructions, tool metrics, audit event redaction, durable idempotency
+  reservation/expiry/corrupt-store handling.
 - Security tests: required token policy, digest authentication, malformed
   headers, constant-time digest comparison, redacted debug output, task-local
-  scope authorization.
-- Transport tests: guarded metrics accounting, MCP path matching, limited
-  STDIO framing/rejection, in-process HTTP server probes, headers, auth
-  status codes, metrics, non-loopback TLS rejection.
+  scope authorization, OIDC JWT issuer/audience/algorithm/scope/schema/tenant
+  verification, and mTLS certificate-fingerprint authentication.
+- Transport tests: guarded metrics accounting, per-tool and pool metrics, MCP
+  path matching, resumable SSE event replay bounds, mTLS client-certificate
+  verification, limited STDIO framing/rejection, in-process HTTP server probes,
+  headers, auth status codes, metrics, non-loopback TLS rejection.
+- SQL lexer/policy property fuzzing: arbitrary SQL and parameter-substitution
+  inputs never panic and validated reads remain read-only.
 - Configuration/startup tests: validation bounds, unknown TOML keys, CLI
-  precedence, TLS/non-loopback rules, secret URL redaction, capability
-  advertisement, ready panel rendering.
+  precedence, TLS/mTLS/non-loopback rules, SSE/audit/idempotency settings,
+  secret URL redaction, capability advertisement, ready panel rendering.
 
 ## Local verification gate
 
@@ -80,7 +85,10 @@ python3 scripts/live_plomid_qualification.py \
 This checks status connectivity, parameterized queries, invalid SQL,
 concurrency, timeouts/recovery, mid-flight disconnects, and bounded
 connectivity failures. Add `--token` and `--limited-token` for authenticated
-deployments.
+deployments. The scheduled `live-qualification` workflow runs this harness when
+`PLOMID_MCP_QUALIFICATION_URL`/`PLOMID_MCP_QUALIFICATION_TOKEN` repository
+secrets are configured, and separately runs the expanded lexer/policy property
+suite with `PROPTEST_CASES=4096`.
 
 ## Documentation validation
 

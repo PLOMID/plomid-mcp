@@ -23,17 +23,22 @@ cannot change server policy.
 - Schema allowlists restrict qualified relations/functions and apply scoped
   `search_path`; database roles and grants remain authoritative.
 - Controlled writes are off by default and require explicit mode+flag, approval
-  digest/token verified in constant time, `sql:write`, unique idempotency key,
-  single DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), schema policy, and database
-  write grants. `COPY`/`TRUNCATE` are rejected.
+  digest/token verified in constant time, `sql:write`, unique idempotency key
+  persisted in a durable hashed reservation store, single DML
+  (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), schema policy, and database write
+  grants. `COPY`/`TRUNCATE` are rejected.
 - Failed/timed-out database operations discard connections instead of recycling
   uncertain state; pool recycling resets session `search_path`.
 
 ## Transport and authorization
 
 - HTTP bearer tokens are stored only as SHA-256 digests, compared in constant
-  time, and excluded from debug/error/log output. Identities carry scopes,
-  tenant context, and optional schema allowlists through request-local state.
+  time, and excluded from debug/error/log output. OIDC JWTs are verified for
+  issuer, optional audience, allowed algorithm, scopes, and claim-derived
+  schemas/tenant with periodic JWKS refresh. mTLS requires CA-verified client
+  certificates and maps SHA-256 certificate fingerprints to identities.
+  Identities carry scopes, tenant context, and optional schema allowlists
+  through request-local state.
 - Loopback HTTP may run without bearer auth; non-loopback binds require direct
   TLS and configured auth by default. Host/Origin validation, body limits,
   per-subject rate limits, and request concurrency apply to MCP traffic.
@@ -47,7 +52,10 @@ cannot change server policy.
 Database URLs, passwords, bearer tokens/digests, approval tokens, SQL
 text/parameters, returned rows, and raw backend errors are excluded from
 client errors and ordinary logs. Backend failures map to `BACKEND_UNAVAILABLE`
-and uncertain writes to `WRITE_OUTCOME_UNCERTAIN`.
+and uncertain writes to `WRITE_OUTCOME_UNCERTAIN`. The optional audit log
+records only schema-versioned metadata events (subject, tenant, tool, outcome,
+safe reason class, duration, affected rows) and never SQL, parameters, rows,
+tokens, or raw errors.
 
 The server exposes no shell or filesystem execution tools and has no telemetry
 vendor dependency. Report suspected vulnerabilities through the repository

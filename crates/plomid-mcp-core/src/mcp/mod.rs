@@ -17,7 +17,6 @@ mod contracts;
 mod tools;
 
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -31,8 +30,11 @@ use rmcp::{
 };
 
 use crate::{
+    audit::{AuditEvent, AuditLog, AuditOutcome},
     config::{Config, SharedConfig},
     database::{DatabaseHealth, PlomidDatabase, PlomidSqlDatabase, UnconfiguredDatabase},
+    metrics::MetricsRegistry,
+    write_idempotency::WriteIdempotencyStore,
 };
 
 pub use contracts::StatusResponse;
@@ -43,7 +45,9 @@ const INSTRUCTIONS: &str = "Workflow: first call plomid.capabilities and inspect
 pub struct McpServer {
     pub(crate) config: SharedConfig,
     pub(crate) database: Arc<dyn PlomidDatabase>,
-    pub(crate) write_idempotency: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    pub(crate) audit: Arc<AuditLog>,
+    pub(crate) metrics: MetricsRegistry,
+    write_idempotency: Arc<WriteIdempotencyStore>,
     tool_router: ToolRouter<Self>,
     prompt_router: rmcp::handler::server::router::prompt::PromptRouter<Self>,
 }
@@ -66,10 +70,16 @@ impl McpServer {
         if config.mode != crate::config::OperatingMode::ControlledWrite || !config.write_enabled {
             tool_router.disable_route("plomid.sql.execute");
         }
+        let audit = Arc::new(AuditLog::new(config.audit_log_path.clone())?);
+        let write_idempotency = Arc::new(WriteIdempotencyStore::new(
+            config.write_idempotency_path.clone(),
+        )?);
         Ok(Self {
             config: Arc::new(config),
             database,
-            write_idempotency: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            audit,
+            metrics: MetricsRegistry::default(),
+            write_idempotency,
             tool_router,
             prompt_router: Self::prompt_router(),
         })
@@ -79,15 +89,74 @@ impl McpServer {
         self.database.health().await
     }
 
-    pub(crate) async fn claim_write(&self, key: &str, ttl: Duration) -> bool {
-        let now = Instant::now();
-        let mut entries = self.write_idempotency.lock().await;
-        entries.retain(|_, expiry| *expiry > now);
-        if entries.contains_key(key) {
-            return false;
-        }
-        entries.insert(key.to_owned(), now + ttl);
-        true
+    pub(crate) fn claim_write(&self, key: &str, ttl: Duration) -> Result<bool> {
+        self.write_idempotency.claim(key, ttl)
+    }
+
+    pub(crate) fn record_tool_result(
+        &self,
+        tool: &'static str,
+        started: Instant,
+        result: &Result<rmcp::model::CallToolResult, rmcp::ErrorData>,
+    ) {
+        let success = result
+            .as_ref()
+            .map(|response| response.is_error != Some(true))
+            .unwrap_or(false);
+        let elapsed = started.elapsed();
+        self.metrics.record_tool(tool, success, elapsed);
+        let identity = plomid_security::current_identity();
+        let (outcome, reason) = match result {
+            Ok(_) => (AuditOutcome::Success, None),
+            Err(error) => (
+                AuditOutcome::Error,
+                Some(classify_audit_error(&error.message)),
+            ),
+        };
+        self.audit.record(&AuditEvent {
+            event: "tool_call",
+            outcome,
+            subject: identity.as_ref().map(|identity| identity.subject.as_str()),
+            tenant: identity
+                .as_ref()
+                .and_then(|identity| identity.tenant.as_deref()),
+            tool: Some(tool),
+            reason,
+            duration_ms: u64::try_from(elapsed.as_millis()).ok(),
+            affected_rows: None,
+        });
+    }
+}
+
+fn classify_audit_error(message: &str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if message.contains("idempotency") {
+        "idempotency_conflict"
+    } else if message.contains("outcome") {
+        "write_outcome_uncertain"
+    } else if message.contains("approval") {
+        "write_approval_denied"
+    } else if message.contains("schema") || message.contains("relation") {
+        "schema_policy_denied"
+    } else if message.contains("disabled") {
+        "write_disabled"
+    } else if message.contains("not permitted") || message.contains("read-only") {
+        "sql_policy_denied"
+    } else if message.contains("input")
+        || message.contains("invalid")
+        || message.contains("required")
+        || message.contains("must")
+        || message.contains("exceeds")
+        || message.contains("too many")
+        || message.contains("parameter")
+        || message.contains("timeout")
+        || message.contains("row_limit")
+    {
+        "invalid_input"
+    } else if message.contains("backend") || message.contains("database") {
+        "backend_unavailable"
+    } else {
+        "error"
     }
 }
 

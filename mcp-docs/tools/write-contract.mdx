@@ -23,10 +23,14 @@ a valid write approval token digest must be configured for validation to pass).
   `TRUNCATE`, and `COPY` are rejected.
 - SQL ≤ 256 KiB, parameters ≤ 64 values of ≤ 64 KiB each, no NUL bytes in SQL
   or parameters.
-- `idempotency_key` 16–256 characters, reserved in-process for
+- `idempotency_key` 16–256 characters, reserved durably for
   `write_approval_ttl_secs` (default 300s; validation range 1–2,592,000s)
-  before dispatch. Reusing an active or unexpired used key is rejected without
-  executing the write.
+  before dispatch. Keys are persisted as SHA-256 digests in
+  `write_idempotency_path` (default under `$XDG_STATE_HOME` or
+  `~/.local/state`) using atomic replacement and `0600` permissions, so
+  reservations survive restarts. Reusing an active or unexpired used key is
+  rejected without executing the write; a corrupt or unwritable store fails
+  closed with `IDEMPOTENCY_STORE_UNAVAILABLE`.
 - Schema allowlist policy and schema scope checks apply for authenticated
   identities.
 - The connected database role must have write privileges.
@@ -72,8 +76,9 @@ WRITE_OUTCOME_UNCERTAIN: commit status is unknown; verify database state before 
 The adapter discards connections left in an unknown protocol/transaction state
 and never claims rollback when commit outcome is unknown. Never blindly retry:
 verify application state using a safe read first, then use a new idempotency
-key only if the write is absent. The idempotency reservation is in-process and
-TTL-bound, not durable across restarts.
+key only if the write is absent. The idempotency reservation is durable across
+restarts for the configured TTL; deleting or losing the state file weakens
+deduplication after a restart.
 
 Client confirmation prompts do not replace server policy or database
 privileges. See [Error model and retries](/tools/errors) and

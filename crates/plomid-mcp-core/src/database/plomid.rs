@@ -30,7 +30,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::{
     ColumnInfo, DatabaseHealth, ExecuteRequest, ExecuteResult, IndexInfo, KeyInfo, PlomidDatabase,
-    QueryRequest, QueryResult, TableDescription, TableInfo,
+    PoolStats, QueryRequest, QueryResult, TableDescription, TableInfo,
 };
 use crate::config::SecretUrl;
 use crate::sql::substitute_parameters;
@@ -328,6 +328,16 @@ impl PlomidDatabase for PlomidSqlDatabase {
             columns,
             keys,
             indexes,
+        })
+    }
+
+    fn pool_stats(&self) -> Option<PoolStats> {
+        let status = self.pool.status();
+        Some(PoolStats {
+            max_size: status.max_size,
+            size: status.size,
+            available: status.available,
+            waiting: status.waiting,
         })
     }
 }

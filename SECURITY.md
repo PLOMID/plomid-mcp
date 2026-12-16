@@ -26,8 +26,16 @@ database dumps, SQL parameters containing customer data, or private keys.
   allowlists for relations and qualified functions.
 - Controlled writes must stay disabled by default and require explicit server
   policy, `sql:write`, approval token digest verification (constant time),
-  unique idempotency key, single DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`),
-  schema policy, and database grants. `COPY` and `TRUNCATE` are rejected.
+  unique idempotency key durably persisted as a hashed reservation, single DML
+  (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), schema policy, and database grants.
+  `COPY` and `TRUNCATE` are rejected.
+- Keep OIDC issuer/algorithm/audience/scope validation and JWKS fetch-over-HTTPS
+  (outside loopback) intact; keep mTLS client-certificate verification and
+  fingerprint mapping intact when `tls_client_ca` is configured.
+- Audit events must remain metadata-only (subject, tenant, tool, outcome, safe
+  reason class, duration, affected rows) and must never accept SQL text,
+  parameters, rows, tokens, or raw backend errors. Protect the audit file and
+  durable idempotency state path with restrictive permissions.
 - Backend failures must map to `BACKEND_UNAVAILABLE`; uncertain write outcomes
   must map to `WRITE_OUTCOME_UNCERTAIN` and discard the connection. Clients
   must verify state before retrying.

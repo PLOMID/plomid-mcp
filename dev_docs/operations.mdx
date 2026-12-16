@@ -20,6 +20,8 @@ description: "Logging behavior, metrics semantics, probe endpoints, resource con
   `write_outcome_uncertain`) without error text.
 - `startup::report_ready` prints the PLOMID ready panel only when STDERR is a
   terminal, with `NO_COLOR` support.
+- Audit events are always emitted through the `plomid_audit` target and
+  optionally appended as JSON lines to `audit_log_path` with 0600 permissions.
 
 ## HTTP endpoints
 
@@ -54,6 +56,14 @@ low-cardinality values:
 | `plomid_http_session_rejected_total` | counter | New-session requests rejected by `max_sessions` |
 | `plomid_http_sessions` | gauge | Live Streamable HTTP sessions in the local session manager |
 | `plomid_http_request_duration_ms` | histogram | Request duration in milliseconds with buckets 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, `+Inf`, plus `_sum` and `_count` |
+| `plomid_tool_calls_total{tool}` | counter | Per-tool MCP invocation count |
+| `plomid_tool_errors_total{tool}` | counter | Per-tool MCP error/invalid-result count |
+| `plomid_tool_duration_ms_sum{tool}` | counter | Per-tool elapsed duration total |
+| `plomid_tool_duration_ms_count{tool}` | counter | Per-tool duration sample count |
+| `plomid_database_pool_max_size` | gauge | Configured pool max size |
+| `plomid_database_pool_size` | gauge | Current pool size |
+| `plomid_database_pool_available` | gauge | Available pooled connections |
+| `plomid_database_pool_waiting` | gauge | Tasks waiting for a connection |
 
 Counter increments use relaxed atomics. The observe middleware also injects
 defensive headers on responses: `x-content-type-options: nosniff`,
@@ -82,7 +92,10 @@ Middleware/resource layers for `/mcp` and `/mcp/*`:
 6. **Identity scope:** wraps the request future with task-local
    `RequestIdentity` used by tool authorization and schema policy.
 7. **rmcp transport config:** allowed hosts/origins with origin validation,
-   JSON response mode, no legacy session mode, max body bytes.
+   JSON response mode when SSE is disabled, resumable SSE event store when
+   enabled, no legacy session mode, max body bytes.
+   mTLS client-certificate verification and fingerprint extraction occur in
+   the TLS acceptor before middleware.
 8. **HTTP/1 header timeout:** both listeners configure the hyper header-read
    timer with `http_header_read_timeout_secs` (default 10s) so a client that
    never finishes its headers is dropped.
@@ -99,7 +112,9 @@ not treated as MCP paths and return `404`.
 - Database: pool `pool_size`, query semaphore `max_concurrent_queries`, 5s
   control-operation deadline for health/schema metadata.
 - HTTP: body size, concurrency, per-minute rate, header-read timeout, live
-  session cap, active request accounting.
+  session cap, SSE replay capacity/TTL, active request accounting.
+- State: durable write idempotency reservations at `write_idempotency_path`
+  (bounded by TTL, pruned on each claim); optional JSONL audit log.
 - STDIO: 4 MiB per newline-delimited message (`MAX_STDIO_MESSAGE_BYTES` in
   `src/main.rs`). Exceeding it causes an `InvalidData` I/O error, process
   shutdown, no non-protocol STDOUT, and no secret-bearing stderr.

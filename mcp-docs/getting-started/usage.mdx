@@ -212,7 +212,7 @@ Administrative statements, transaction statements, multi-statement SQL, and
 and `committed: true`. If the server returns `WRITE_OUTCOME_UNCERTAIN`, the
 commit status is unknown: inspect application state with a safe read before
 retrying with a new idempotency key. Never blindly retry a timed-out write.
-The idempotency reservation is in-process and expires after
+The idempotency reservation is persisted durably and expires after
 `write_approval_ttl_secs`.
 
 ## 8. Handle errors

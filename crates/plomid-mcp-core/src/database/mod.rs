@@ -17,7 +17,7 @@ mod unconfigured;
 
 pub use adapter::{
     ColumnInfo, DatabaseHealth, ExecuteRequest, ExecuteResult, IndexInfo, KeyInfo, PlomidDatabase,
-    QueryMeta, QueryRequest, QueryResponse, QueryResult, TableDescription, TableInfo,
+    PoolStats, QueryMeta, QueryRequest, QueryResponse, QueryResult, TableDescription, TableInfo,
 };
 pub use plomid::PlomidSqlDatabase;
 pub use unconfigured::UnconfiguredDatabase;

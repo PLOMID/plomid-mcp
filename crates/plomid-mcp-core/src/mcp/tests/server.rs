@@ -33,6 +33,12 @@ fn config() -> Config {
         rate_limit_per_minute: 60,
         http_header_read_timeout_secs: 10,
         max_sessions: 8,
+        sse_enabled: true,
+        sse_event_store_capacity: 4_096,
+        sse_event_ttl_secs: 300,
+        tls_client_ca: None,
+        audit_log_path: None,
+        write_idempotency_path: None,
         write_enabled: false,
         write_approval_token_sha256: None,
         write_approval_ttl_secs: 300,
@@ -72,22 +78,22 @@ async fn write_idempotency_reservation_rejects_duplicates_and_expires() {
     assert!(
         server
             .claim_write("key-one", Duration::from_millis(30))
-            .await
+            .expect("claim")
     );
     assert!(
         !server
             .claim_write("key-one", Duration::from_millis(30))
-            .await
+            .expect("claim")
     );
     assert!(
         server
             .claim_write("key-two", Duration::from_millis(30))
-            .await
+            .expect("claim")
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         server
             .claim_write("key-one", Duration::from_millis(30))
-            .await
+            .expect("claim")
     );
 }

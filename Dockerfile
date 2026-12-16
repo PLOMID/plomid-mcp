@@ -23,11 +23,16 @@ RUN set -eux; \
     apt-get install --no-install-recommends --yes ca-certificates; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --system --gid 10001 plomid; \
-    useradd --system --uid 10001 --gid plomid --home-dir /nonexistent \
-      --shell /usr/sbin/nologin plomid
+    useradd --system --uid 10001 --gid plomid --home-dir /var/lib/plomid \
+      --shell /usr/sbin/nologin plomid; \
+    mkdir -p /var/lib/plomid; \
+    chown plomid:plomid /var/lib/plomid
 COPY --from=builder /build/target/release/plomid-mcp /usr/local/bin/plomid-mcp
 RUN chmod 0755 /usr/local/bin/plomid-mcp
-ENV NO_COLOR=1
+ENV NO_COLOR=1 \
+    XDG_STATE_HOME=/var/lib/plomid
+VOLUME ["/var/lib/plomid"]
+WORKDIR /var/lib/plomid
 USER plomid:plomid
 # The default command is STDIO; HTTP deployments must pass `http` plus their
 # TLS, config, and secret mounts. There is intentionally no HEALTHCHECK:

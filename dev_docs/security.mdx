@@ -35,6 +35,13 @@ description: "Trust boundaries, controls, SQL/transport hardening, redaction, da
   checks fail closed when an identity is present but lacks the scope.
 - Non-empty schema allowlists constrain metadata filtering/access, statically
   qualified SQL relations/functions, and session/local `search_path`.
+- OIDC JWTs are verified for allowed algorithm, issuer, optional audience,
+  known `kid`/signature, required scopes, and claim-derived schemas/tenant.
+  JWKS keys load at startup from a file or HTTPS URL and refresh on
+  `jwks_refresh_secs`.
+- mTLS requires a CA-signed client certificate when `tls_client_ca` is set and
+  maps the verified leaf certificate SHA-256 fingerprint to a configured
+  identity; unknown fingerprints are denied.
 - Loopback HTTP may run without bearer auth; non-loopback binds require direct
   TLS and configured auth by default.
 
@@ -78,7 +85,8 @@ description: "Trust boundaries, controls, SQL/transport hardening, redaction, da
   reports compatibility mode in warnings.
 - **Controlled writes** require explicit mode + `write_enabled`, approval
   digest and per-call approval token (verified constant-time), `sql:write`,
-  idempotency key 16–256 bytes reserved before dispatch, single `INSERT` /
+  idempotency key 16–256 bytes durably persisted (SHA-256 hashed, atomic
+  replacement, 0600 permissions) before dispatch, single `INSERT` /
   `UPDATE` / `DELETE` / `MERGE` statement, schema scope, and database write
   grants. `COPY` and `TRUNCATE` are classified administrative and rejected by
   controlled-write validation.
@@ -97,7 +105,13 @@ description: "Trust boundaries, controls, SQL/transport hardening, redaction, da
   `http_header_read_timeout_secs`.
 - Security headers added on every response.
 - Non-loopback HTTP requires configured TLS certificate/key; TLS is loaded
-  with rustls via `axum_server`.
+  with rustls via `axum_server`. Optional mTLS verifies client certificates
+  through `WebPkiClientVerifier` and flags `peer_certificates` are assumed
+  verified before fingerprint extraction.
+- SSE resumability uses a bounded, TTL-pruned in-memory event store; unknown
+  or expired `Last-Event-ID` values fail replay rather than guessing.
+- Audit events are metadata-only and never accept SQL, parameters, rows,
+  tokens, or raw errors; file permissions are set to 0600 on Unix.
 - STDIO bounds each message to 4 MiB and keeps STDOUT protocol-only; logs go
   to STDERR. `rmcp` log target is disabled to avoid peer-controlled logs.
 
@@ -124,7 +138,13 @@ description: "Trust boundaries, controls, SQL/transport hardening, redaction, da
   literals; database session settings that change string escape behavior are
   outside the adapter's control. Prefer endpoints supporting protocol
   placeholders where available.
-- Idempotency reservations are in-process only, TTL-bound, and lost on restart.
+- Durable idempotency reservations are a local JSON file, not a distributed
+  store; a lost/deleted file weakens deduplication after restart, and a
+  corrupt/unwritable file fails closed.
+- SSE replay state is in memory per process and does not survive restarts or
+  span replicas.
+- The audit log is local JSONL output; ship it to append-only storage and
+  protect the file.
 - `/metrics`, `/healthz`, `/readyz` are unauthenticated; restrict at network
   boundary.
 - Passing default tests does not prove absence of vulnerabilities or complete

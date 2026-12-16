@@ -4,8 +4,13 @@
 // Authentication policy tests: required token configuration, digest
 // authentication, redacted errors/debug output, and scope authorization.
 
-use super::{AuthError, AuthFileConfig, AuthPolicy, AuthTokenConfig};
+use super::{
+    AuthError, AuthFileConfig, AuthMtlsClientConfig, AuthPolicy, AuthTokenConfig, OidcFileConfig,
+};
 use axum::http::{HeaderMap, HeaderValue};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use serde_json::json;
+use tempfile::NamedTempFile;
 
 const SECRET_DIGEST: &str = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
 
@@ -20,6 +25,8 @@ fn policy() -> AuthPolicy {
                 scopes: vec!["sql:read".into()],
                 schemas: vec!["public".into()],
             }]),
+            oidc: None,
+            mtls_clients: None,
         },
         false,
     )
@@ -32,7 +39,9 @@ fn rejects_required_policy_without_tokens() {
         AuthPolicy::from_file(
             AuthFileConfig {
                 required: Some(true),
-                tokens: None
+                tokens: None,
+                oidc: None,
+                mtls_clients: None,
             },
             false
         )
@@ -77,6 +86,8 @@ fn rejects_invalid_auth_token_fields() {
                 AuthFileConfig {
                     required: Some(true),
                     tokens: Some(vec![token]),
+                    oidc: None,
+                    mtls_clients: None,
                 },
                 false
             )
@@ -155,6 +166,133 @@ fn debug_output_redacts_configured_credential_entries() {
     assert!(output.contains("redacted credential entries"));
     assert!(!output.contains(SECRET_DIGEST));
     assert!(!output.contains("agent"));
+}
+
+fn oidc_policy(jwks_path: std::path::PathBuf) -> AuthPolicy {
+    AuthPolicy::from_file(
+        AuthFileConfig {
+            required: Some(true),
+            tokens: None,
+            oidc: Some(OidcFileConfig {
+                issuer: "https://issuer.example".into(),
+                audience: Some("plomid-mcp".into()),
+                jwks_url: None,
+                jwks_path: Some(jwks_path),
+                algorithms: vec!["HS256".into()],
+                required_scopes: vec!["mcp:read".into()],
+                scope_claim: "scope".into(),
+                schemas_claim: "schemas".into(),
+                tenant_claim: "tenant".into(),
+                jwks_refresh_secs: 300,
+            }),
+            mtls_clients: None,
+        },
+        false,
+    )
+    .expect("oidc policy")
+}
+
+#[test]
+fn authenticates_oidc_jwt_with_scopes_schemas_and_tenant() {
+    let jwks = NamedTempFile::new().expect("jwks");
+    std::fs::write(
+        jwks.path(),
+        r#"{"keys":[{"kty":"oct","kid":"test-key","alg":"HS256","k":"c2VjcmV0"}]}"#,
+    )
+    .expect("write jwks");
+    let claims = json!({
+        "sub": "oidc-agent",
+        "iss": "https://issuer.example",
+        "aud": "plomid-mcp",
+        "exp": chrono_future_expiry(),
+        "scope": "mcp:read sql:read",
+        "schemas": ["public", "tenant_a"],
+        "tenant": "tenant-a"
+    });
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some("test-key".into());
+    let token = encode(&header, &claims, &EncodingKey::from_secret(b"secret")).expect("encode");
+    let policy = oidc_policy(jwks.path().to_path_buf());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    let identity = policy.authenticate(&headers).expect("oidc identity");
+    assert_eq!(identity.subject, "oidc-agent");
+    assert_eq!(identity.tenant.as_deref(), Some("tenant-a"));
+    assert_eq!(identity.scopes, vec!["mcp:read", "sql:read"]);
+    assert_eq!(identity.schemas, vec!["public", "tenant_a"]);
+}
+
+#[test]
+fn rejects_oidc_token_with_wrong_issuer_audience_or_scope() {
+    let jwks = NamedTempFile::new().expect("jwks");
+    std::fs::write(
+        jwks.path(),
+        r#"{"keys":[{"kty":"oct","kid":"test-key","alg":"HS256","k":"c2VjcmV0"}]}"#,
+    )
+    .expect("write jwks");
+    let policy = oidc_policy(jwks.path().to_path_buf());
+    for claims in [
+        json!({"sub":"agent","iss":"https://wrong.example","aud":"plomid-mcp","exp":chrono_future_expiry(),"scope":"mcp:read"}),
+        json!({"sub":"agent","iss":"https://issuer.example","aud":"wrong","exp":chrono_future_expiry(),"scope":"mcp:read"}),
+        json!({"sub":"agent","iss":"https://issuer.example","aud":"plomid-mcp","exp":chrono_future_expiry(),"scope":"sql:read"}),
+    ] {
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(b"secret"),
+        )
+        .expect("encode");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let error = policy
+            .authenticate(&headers)
+            .expect_err("reject oidc token");
+        assert_eq!(error.to_string(), "ACCESS_DENIED");
+    }
+}
+
+fn chrono_future_expiry() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+        + 3600
+}
+
+#[test]
+fn authenticates_mtls_certificate_fingerprint_identity() {
+    let fingerprint = "ab".repeat(32);
+    let policy = AuthPolicy::from_file(
+        AuthFileConfig {
+            required: Some(true),
+            tokens: None,
+            oidc: None,
+            mtls_clients: Some(vec![AuthMtlsClientConfig {
+                cert_sha256: fingerprint.clone(),
+                subject: "mtls-agent".into(),
+                tenant: Some("tenant-mtls".into()),
+                scopes: vec!["mcp:read".into(), "sql:read".into()],
+                schemas: vec!["public".into()],
+            }]),
+        },
+        false,
+    )
+    .expect("mtls policy");
+    let identity = policy
+        .authenticate_with_client_cert(&HeaderMap::new(), Some(&fingerprint))
+        .expect("mtls identity");
+    assert_eq!(identity.subject, "mtls-agent");
+    assert_eq!(identity.tenant.as_deref(), Some("tenant-mtls"));
+    let unmapped = policy
+        .authenticate_with_client_cert(&HeaderMap::new(), Some(&"cd".repeat(32)))
+        .expect_err("unmapped cert");
+    assert_eq!(unmapped.to_string(), "ACCESS_DENIED");
 }
 
 #[tokio::test]

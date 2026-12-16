@@ -13,5 +13,7 @@
 // Transport module boundary for local STDIO composition and
 // authenticated Streamable HTTP serving.
 
+pub mod event_store;
 pub mod http;
 pub mod limited_stdio;
+pub mod mtls;

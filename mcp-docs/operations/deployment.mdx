@@ -5,10 +5,14 @@ description: "Production deployment, TLS, probes, graceful shutdown, container a
 
 # Deployment guide
 
-PLOMID-MCP is a stateless adapter process. It does not bundle PLOMID, store
-database files, or persist application data. Persistent state is limited to
-the in-process controlled-write idempotency map, which is lost on restart and
-is not a durable deduplication store.
+PLOMID-MCP is a protocol adapter that does not bundle PLOMID, store database
+files, or persist application data. Persistent adapter state is limited to the
+durable controlled-write idempotency reservation store at
+`write_idempotency_path` (default under `$XDG_STATE_HOME` or `~/.local/state`)
+and the optional JSONL audit log at `audit_log_path`. Resumable SSE events are
+held in memory and bounded by `sse_event_store_capacity` and
+`sse_event_ttl_secs`; they are not durable across restarts or shared between
+replicas.
 
 ## Deployment checklist
 
@@ -22,8 +26,12 @@ is not a durable deduplication store.
       are enabled.
 - [ ] Verify the PLOMID server certificate against a trusted CA; set
       `SSL_CERT_FILE` for a private CA. Never disable certificate verification.
-- [ ] For non-loopback HTTP binds, configure `tls_cert`, `tls_key`, and bearer
-      token digests under `auth`.
+- [ ] For non-loopback HTTP binds, configure `tls_cert`, `tls_key`, and at
+      least one of bearer token digests, OIDC JWT verification, or mTLS client
+      identities under `auth`.
+- [ ] Mount durable state (`write_idempotency_path` and, if enabled,
+      `audit_log_path`) on a writable volume with restrictive permissions; a
+      corrupt or unwritable idempotency store fails closed.
 - [ ] Set explicit `allowed_hosts` and `allowed_origins` for the deployed
       hostname/client origins.
 - [ ] Restrict `/healthz`, `/readyz`, and `/metrics` at the network/proxy
@@ -31,7 +39,8 @@ is not a durable deduplication store.
 - [ ] Tune `pool_size`, `max_concurrent_queries`, `http_concurrency`,
       `rate_limit_per_minute`, `max_sessions`, `http_header_read_timeout_secs`,
       `max_rows`, and `max_result_bytes` for workload and database capacity.
-- [ ] Configure log shipping for STDERR JSON logs with redaction intact.
+- [ ] Configure log shipping for STDERR JSON logs and optionally ship the
+      secret-free audit JSONL file to append-only storage.
 
 ## Configuration validation and startup
 
@@ -69,6 +78,12 @@ subject = "data-assistant"
 scopes = ["mcp:read", "sql:read", "schema:read"]
 schemas = ["public"]
 ```
+
+OIDC identities are verified from a JWKS URL or local `jwks_path`, refreshed at
+startup and every `jwks_refresh_secs`. For mutual TLS, set `tls_client_ca` to
+a PEM CA bundle and map trusted client-certificate SHA-256 fingerprints in
+`[[auth.mtls_clients]]`; all TCP clients must then present a CA-signed
+certificate.
 
 If terminating TLS at a trusted reverse proxy, keep auth required and bind the
 adapter to loopback or a private network interface; only the proxy should
@@ -137,7 +152,7 @@ container network, not container `localhost`.
 |---|---|
 | `GET /healthz` | Process liveness; returns `200 ok\n` while serving. |
 | `GET /readyz` | Bounded (2s) live database check; `200 ready\n` or `503 database unavailable\n`. |
-| `GET /metrics` | Prometheus-style HTTP counters, request-duration histogram, active-request and live-session gauges. |
+| `GET /metrics` | Prometheus-style HTTP counters, request-duration histogram, active-request and live-session gauges, per-tool call/error/duration metrics, and database pool gauges. |
 | STDERR | Human-readable colored logs on terminals; JSON logs when redirected; secrets and request data excluded. |
 
 Set `RUST_LOG`/`--log-level` within reason and `NO_COLOR=1` to disable terminal

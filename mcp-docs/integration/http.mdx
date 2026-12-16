@@ -12,16 +12,22 @@ plomid-mcp --database-url "$PLOMID_DATABASE_URL" \
 
 Connect to `/mcp` using the standard Streamable HTTP MCP transport. `/healthz`
 is process liveness, `/readyz` performs a bounded current database check, and
-`/metrics` exposes low-cardinality counters, a request-duration histogram, and
-the live session gauge. These three endpoints are not behind bearer auth;
-restrict them at the network boundary if needed.
+`/metrics` exposes low-cardinality HTTP counters, a request-duration histogram,
+the live session gauge, per-tool call/error/duration metrics, and database pool
+utilization gauges. These three endpoints are not behind bearer auth; restrict
+them at the network boundary if needed.
 
 ## Server policy
 
 - Host and Origin validation against configured allowlists.
-- Bearer token digests with per-operation scopes and optional schema
-  allowlists for `/mcp` and `/mcp/*` paths (`/mcp-invalid` is not treated as an
-  MCP path).
+- Bearer token digests, OIDC JWT verification with periodic JWKS refresh, and
+  mTLS certificate-fingerprint identities with per-operation scopes and optional
+  schema allowlists for `/mcp` and `/mcp/*` paths (`/mcp-invalid` is not treated
+  as an MCP path).
+- Server-Sent Events responses are enabled by default (`sse_enabled = true`)
+  and support `Last-Event-ID` resumption from a bounded in-memory event store
+  (`sse_event_store_capacity`, `sse_event_ttl_secs`). Set `sse_enabled = false`
+  to force JSON-only responses.
 - Request body limit (default 4 MiB), per-subject rate limit (default 600/min),
   and active request concurrency (default 64). Rate and concurrency overflow
   return `429` with `Retry-After` (60s and 1s).

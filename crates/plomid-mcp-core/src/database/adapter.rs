@@ -25,6 +25,20 @@ pub trait PlomidDatabase: Send + Sync {
     async fn list_schemas(&self) -> Result<Vec<String>>;
     async fn list_tables(&self, schema: Option<String>) -> Result<Vec<TableInfo>>;
     async fn describe_table(&self, schema: String, table: String) -> Result<TableDescription>;
+
+    /// Snapshot connection-pool utilization for metrics. Backends without a
+    /// pool return `None`.
+    fn pool_stats(&self) -> Option<PoolStats> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolStats {
+    pub max_size: usize,
+    pub size: usize,
+    pub available: usize,
+    pub waiting: usize,
 }
 
 #[derive(Clone, Debug)]

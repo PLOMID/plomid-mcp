@@ -18,7 +18,9 @@ Implementation files:
 pub struct McpServer {
     pub(crate) config: SharedConfig,                    // Arc<Config>
     pub(crate) database: Arc<dyn PlomidDatabase>,       // injected backend
-    pub(crate) write_idempotency: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    pub(crate) audit: Arc<AuditLog>,                    // secret-free JSONL/tracing audit
+    pub(crate) metrics: MetricsRegistry,                // per-tool counters/durations
+    write_idempotency: Arc<WriteIdempotencyStore>,      // durable hashed reservations
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
 }
@@ -135,11 +137,20 @@ do not touch the database. Tests for both categories live in
    idempotency key 16–256 characters.
 5. Identity schema scope check.
 6. `claim_write(idempotency_key, Duration::from_secs(write_approval_ttl_secs))`:
-   lock map, prune expired keys, reject existing key, insert now+TTL.
+   hash key with SHA-256, prune expired entries, reject existing key, insert
+   now+TTL, and atomically persist to `write_idempotency_path` (temp file +
+   rename, 0600 on Unix). Persistence failure releases the in-memory entry and
+   returns `IDEMPOTENCY_STORE_UNAVAILABLE`; conflicts record a `write_denied`
+   audit event.
 7. `database.execute(ExecuteRequest)`; backend errors mapped by `backend`
-   (including uncertain writes).
-8. Return `ExecuteResponse { schema_version: "1", committed, data }`, where
+   (including uncertain writes) and recorded as `write_failed` audit events.
+8. Record a `write_committed` audit event with `affected_rows`.
+9. Return `ExecuteResponse { schema_version: "1", committed, data }`, where
    successful adapter execution sets `committed: true` and `affected_rows`.
+
+Every tool handler wraps its result through `record_tool_result`, which
+updates per-tool `MetricsRegistry` call/error/duration values and emits a
+metadata-only `tool_call` audit event with classified safe error reason.
 
 The idempotency claim happens before dispatch, so a definite pre-dispatch
 failure still consumes the key until TTL; this is intentional to avoid

@@ -33,10 +33,40 @@ Rules enforced at startup:
 - Digests must be unique; duplicate digests are rejected.
 - `subject` must be non-empty.
 - Empty entries in `scopes` or `schemas` are rejected.
-- Unknown fields in the `[auth]` object or token entries are rejected.
-- `required = true` with no tokens is rejected.
+- Unknown fields in the `[auth]` object or token/oidc/mTLS entries are rejected.
+- `required = true` with no bearer tokens, OIDC configuration, or mTLS clients
+  is rejected.
 - Non-loopback binds default to required authentication and require TLS.
 - Binding to loopback may run with auth disabled for local development.
+
+## OIDC JWT identities
+
+Configure `[auth.oidc]` with an `issuer`, optional `audience`, and exactly one
+of `jwks_url` (HTTPS outside loopback) or `jwks_path`. Tokens must use an
+algorithm listed in `algorithms` (default `RS256`), carry a non-empty `sub`,
+and include every entry in `required_scopes`. The `scope` claim is parsed as a
+whitespace-delimited string or string array; `schemas` and `tenant` come from
+configurable claim names (defaults `schemas` and `tenant`). Signing keys load
+at startup and refresh every `jwks_refresh_secs` (default 300). A token with an
+unknown `kid` is rejected.
+
+```toml
+[auth.oidc]
+issuer = "https://issuer.example.internal"
+audience = "plomid-mcp"
+jwks_url = "https://issuer.example.internal/.well-known/jwks.json"
+required_scopes = ["mcp:read"]
+```
+
+## Mutual TLS identities
+
+Set `tls_client_ca` to a PEM CA bundle and configure `[[auth.mtls_clients]]`
+entries keyed by the SHA-256 fingerprint of the client certificate DER
+(`cert_sha256`, 64 hex characters, unique). When configured, every TCP client
+must present a certificate signed by the CA; the verified leaf certificate's
+fingerprint is mapped to its subject, tenant, scopes, and schemas. mTLS is
+checked before bearer/OIDC authentication, and an unrecognized client
+certificate is rejected with `403`.
 
 Generate a digest without storing the raw token in configuration:
 
@@ -88,6 +118,10 @@ isolation.
 ## Authentication handling
 
 - `Authorization: Bearer <token>` is parsed case-insensitively for the scheme.
+- A verified mTLS client certificate authenticates before bearer/OIDC; a client
+  certificate that does not match a configured fingerprint is denied.
+- Bearer tokens are checked against configured SHA-256 digests first, then
+  verified as OIDC JWTs when `[auth.oidc]` is configured.
 - A missing or malformed authorization header returns `401` when auth is
   required.
 - Unknown tokens return `403`; presented tokens are never echoed.

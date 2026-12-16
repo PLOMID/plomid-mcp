@@ -34,13 +34,24 @@ use axum::{
 use plomid_security::{AuthError, AuthPolicy};
 use rmcp::transport::{
     StreamableHttpServerConfig, StreamableHttpService,
-    streamable_http_server::session::local::LocalSessionManager,
+    streamable_http_server::session::{EventStore, local::LocalSessionManager},
 };
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::{config::Config, database::PlomidDatabase, mcp::McpServer};
+use crate::{
+    audit::{AuditEvent, AuditLog, AuditOutcome},
+    config::Config,
+    database::{PlomidDatabase, PoolStats},
+    mcp::McpServer,
+    metrics::MetricsRegistry,
+};
+
+use super::{
+    event_store::BoundedEventStore,
+    mtls::{ClientCertificate, MtlsAcceptor, rustls_config_with_client_ca},
+};
 
 /// Header carrying the MCP session identifier.
 const SESSION_ID_HEADER: &str = "mcp-session-id";
@@ -56,27 +67,67 @@ pub async fn serve(server: McpServer, config: &Config) -> Result<()> {
     if !config.bind.ip().is_loopback() && config.tls_cert.is_none() {
         bail!("remote HTTP binding requires configured TLS certificate and key");
     }
+    config
+        .auth
+        .refresh_oidc()
+        .await
+        .context("failed to load OIDC signing keys")?;
     let cancellation = CancellationToken::new();
+    if let Some(interval) = config.auth.oidc_refresh_interval() {
+        let auth = config.auth.clone();
+        let refresh_cancellation = cancellation.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = refresh_cancellation.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if auth.refresh_oidc().await.is_err() {
+                            tracing::warn!(
+                                error_class = "oidc_jwks_refresh_failed",
+                                "failed to refresh OIDC signing keys"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
     let http_config = StreamableHttpServerConfig::default()
         .with_allowed_hosts(config.allowed_hosts.clone())
         .with_allowed_origins(config.allowed_origins.clone())
         .enforce_origin_validation()
-        .with_json_response(true)
+        .with_json_response(!config.sse_enabled)
         .with_legacy_session_mode(false)
         .with_max_request_body_bytes(config.max_request_body_bytes)
         .with_cancellation_token(cancellation.clone());
     let database = server.database.clone();
-    let sessions = Arc::new(LocalSessionManager::default());
+    let mut sessions = LocalSessionManager::default();
+    if config.sse_enabled {
+        let event_store: Arc<dyn EventStore> = Arc::new(BoundedEventStore::new(
+            config.sse_event_store_capacity,
+            Duration::from_secs(config.sse_event_ttl_secs),
+        ));
+        sessions = sessions.with_event_store(event_store);
+    }
+    let sessions = Arc::new(sessions);
+    let server_audit = server.audit.clone();
+    let server_metrics = server.metrics.clone();
     let service =
         StreamableHttpService::new(move || Ok(server.clone()), sessions.clone(), http_config);
     let http_state = Arc::new(HttpState {
         auth: config.auth.clone(),
+        database: database.clone(),
         concurrency: Semaphore::new(config.http_concurrency),
         rate: Mutex::new(HashMap::new()),
         rate_limit_per_minute: config.rate_limit_per_minute,
         max_sessions: config.max_sessions,
         sessions: sessions.clone(),
+        audit: server_audit,
         metrics: Arc::new(HttpMetrics::default()),
+        mcp_metrics: server_metrics,
     });
     let app = Router::new()
         .route("/healthz", get(liveness))
@@ -88,9 +139,12 @@ pub async fn serve(server: McpServer, config: &Config) -> Result<()> {
         .with_state(http_state);
     let header_timeout = Duration::from_secs(config.http_header_read_timeout_secs);
     if let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) {
-        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+        let tls = match &config.tls_client_ca {
+            Some(client_ca) => rustls_config_with_client_ca(cert, key, client_ca)?,
+            None => axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?,
+        };
         let handle = axum_server::Handle::new();
-        let mut listener = axum_server::bind_rustls(config.bind, tls);
+        let mut listener = axum_server::bind(config.bind).acceptor(MtlsAcceptor::new(tls));
         listener
             .http_builder()
             .http1()
@@ -136,12 +190,15 @@ pub async fn serve(server: McpServer, config: &Config) -> Result<()> {
 
 struct HttpState {
     auth: AuthPolicy,
+    database: Arc<dyn PlomidDatabase>,
     concurrency: Semaphore,
     rate: Mutex<HashMap<String, RateWindow>>,
     rate_limit_per_minute: u32,
     max_sessions: usize,
     sessions: Arc<LocalSessionManager>,
+    audit: Arc<AuditLog>,
     metrics: Arc<HttpMetrics>,
+    mcp_metrics: MetricsRegistry,
 }
 
 struct HttpMetrics {
@@ -190,8 +247,14 @@ impl HttpMetrics {
         }
     }
 
-    /// Render Prometheus text format for aggregate HTTP transport metrics.
-    fn render(&self, active_sessions: usize) -> String {
+    /// Render Prometheus text format for aggregate HTTP transport metrics,
+    /// per-tool MCP metrics, and database pool utilization.
+    fn render(
+        &self,
+        active_sessions: usize,
+        tool_metrics: &MetricsRegistry,
+        pool_stats: Option<PoolStats>,
+    ) -> String {
         let mut body = format!(
             "# TYPE plomid_http_requests_total counter\nplomid_http_requests_total {}\n\
              # TYPE plomid_http_responses_4xx_total counter\nplomid_http_responses_4xx_total {}\n\
@@ -227,6 +290,16 @@ impl HttpMetrics {
              plomid_http_request_duration_ms_count {count}\n",
             self.duration_ms_sum.load(Ordering::Relaxed),
         ));
+        body.push_str(&tool_metrics.render());
+        if let Some(pool) = pool_stats {
+            body.push_str(&format!(
+                "# TYPE plomid_database_pool_max_size gauge\nplomid_database_pool_max_size {}\n\
+                 # TYPE plomid_database_pool_size gauge\nplomid_database_pool_size {}\n\
+                 # TYPE plomid_database_pool_available gauge\nplomid_database_pool_available {}\n\
+                 # TYPE plomid_database_pool_waiting gauge\nplomid_database_pool_waiting {}\n",
+                pool.max_size, pool.size, pool.available, pool.waiting
+            ));
+        }
         body
     }
 }
@@ -278,7 +351,14 @@ async fn authenticate(
     if !is_mcp_path(request.uri().path()) {
         return next.run(request).await;
     }
-    match state.auth.authenticate(request.headers()) {
+    let client_certificate = request
+        .extensions()
+        .get::<ClientCertificate>()
+        .map(|certificate| certificate.sha256.clone());
+    match state
+        .auth
+        .authenticate_with_client_cert(request.headers(), client_certificate.as_deref())
+    {
         Ok(identity) => {
             tracing::debug!(
                 path = %request.uri().path(),
@@ -330,6 +410,16 @@ async fn authenticate(
                 .metrics
                 .auth_failures_total
                 .fetch_add(1, Ordering::Relaxed);
+            state.audit.record(&AuditEvent {
+                event: "authentication_failed",
+                outcome: AuditOutcome::Denied,
+                subject: None,
+                tenant: None,
+                tool: None,
+                reason: Some("auth_required"),
+                duration_ms: None,
+                affected_rows: None,
+            });
             (StatusCode::UNAUTHORIZED, "authentication required\n").into_response()
         }
         Err(_) => {
@@ -337,6 +427,16 @@ async fn authenticate(
                 .metrics
                 .auth_failures_total
                 .fetch_add(1, Ordering::Relaxed);
+            state.audit.record(&AuditEvent {
+                event: "authentication_failed",
+                outcome: AuditOutcome::Denied,
+                subject: None,
+                tenant: None,
+                tool: None,
+                reason: Some("access_denied"),
+                duration_ms: None,
+                affected_rows: None,
+            });
             (StatusCode::FORBIDDEN, "access denied\n").into_response()
         }
     }
@@ -439,12 +539,15 @@ async fn observe(
 
 async fn metrics(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     let active_sessions = state.sessions.sessions.read().await.len();
+    let pool_stats = state.database.pool_stats();
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        state.metrics.render(active_sessions),
+        state
+            .metrics
+            .render(active_sessions, &state.mcp_metrics, pool_stats),
     )
 }
 

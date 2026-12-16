@@ -72,8 +72,11 @@ bypass.
 **Symptoms:** 401/403 or an MCP access-denied tool error.
 
 **Diagnose:** check token digest provisioning, token validity in the secret
-manager, configured scopes, and schema allowlist. Never paste bearer values
-into commands, logs, or tickets.
+manager, configured scopes, and schema allowlist. For OIDC verify issuer,
+audience, allowed algorithm, required scopes, and JWKS refresh; for mTLS verify
+client certificate fingerprint mapping and CA trust. Audit events record only
+an `auth_required`/`access_denied` reason without credentials. Never paste
+bearer values into commands, logs, or tickets.
 
 **Expected:** unauthenticated remote requests are rejected when auth is
 required; valid identities still need the operation scope. Correct identity
@@ -88,8 +91,10 @@ tools return a backend error.
 **Diagnose:** compare `/healthz` (process) and `/readyz` (database); run
 `plomid-mcp doctor` only in an authorized environment. Check PLOMID service,
 network, documented connection/auth settings, server grants, pool size, and
-aggregate 5xx/latency metrics. Never run ad-hoc mutations as a connectivity
-probe.
+aggregate 5xx/latency metrics plus per-tool and `plomid_database_pool_*`
+gauges. If writes fail with `IDEMPOTENCY_STORE_UNAVAILABLE`, repair the state
+path permissions/file; the server fails closed rather than skipping
+deduplication. Never run ad-hoc mutations as a connectivity probe.
 
 **Expected:** liveness may remain 200 while database readiness is 503. Restore
 the documented PLOMID endpoint and verify readiness recovers. Do not retry a

@@ -66,7 +66,8 @@ remain authoritative.
 `plomid.sql.execute` is removed from the MCP route table unless the server is
 in `controlled-write` mode with `write_enabled = true`. When enabled it
 requires `sql:write`, a configured approval digest and matching raw approval
-token, a 16–256 character idempotency key reserved before dispatch, a single
+token, a 16–256 character idempotency key durably reserved (hashed and
+atomically persisted in `write_idempotency_path`) before dispatch, a single
 `INSERT`/`UPDATE`/`DELETE`/`MERGE` statement, schema policy, and database write
 grants. The write runs in a transaction and reports commit status; commit
 timeouts/errors map to `WRITE_OUTCOME_UNCERTAIN` so clients verify state

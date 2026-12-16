@@ -40,12 +40,19 @@ typos and unsupported keys fail startup rather than being silently ignored.
 | `rate_limit_per_minute` | `--rate-limit-per-minute` / `PLOMID_MCP_RATE_LIMIT_PER_MINUTE` | 600 | 1–1,000,000 per principal per 60s window |
 | `http_header_read_timeout_secs` | `--http-header-read-timeout-secs` / `PLOMID_MCP_HTTP_HEADER_READ_TIMEOUT_SECS` | 10 | 1–300 seconds; applied to the hyper HTTP/1 header-read timer on both listeners |
 | `max_sessions` | `--max-sessions` / `PLOMID_MCP_MAX_SESSIONS` | 1,024 | 1–100,000 concurrent Streamable HTTP sessions |
+| `sse_enabled` | `--sse-enabled` / `PLOMID_MCP_SSE_ENABLED` | `true` | enables SSE streaming and `Last-Event-ID` resumption; false forces JSON responses |
+| `sse_event_store_capacity` | `--sse-event-store-capacity` / `PLOMID_MCP_SSE_EVENT_STORE_CAPACITY` | 4,096 | 1–100,000 retained replay events |
+| `sse_event_ttl_secs` | `--sse-event-ttl-secs` / `PLOMID_MCP_SSE_EVENT_TTL_SECS` | 300 | 1–86,400 seconds event retention |
+| `audit_log_path` | `--audit-log-path` / `PLOMID_MCP_AUDIT_LOG_PATH` | unset | optional JSONL file path; must not be a directory |
+| `write_idempotency_path` | `--write-idempotency-path` / `PLOMID_MCP_WRITE_IDEMPOTENCY_PATH` | XDG/HOME state path | durable JSON reservation store; must not be a directory; corrupt/unwritable stores fail closed |
 | `write_enabled` | `--write-enabled` / `PLOMID_MCP_WRITE_ENABLED` | `false` | requires controlled-write mode and approval digest |
 | `write_approval_token_sha256` | `--write-approval-token-sha256` / `PLOMID_MCP_WRITE_APPROVAL_TOKEN_SHA256` | unset | 64 hex characters |
 | `write_approval_ttl_secs` | `--write-approval-ttl-secs` / `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` | 300 | 1–2,592,000 seconds |
 | `tls_cert`, `tls_key` | `--tls-cert`, `--tls-key` / `PLOMID_MCP_TLS_CERT`, `PLOMID_MCP_TLS_KEY` | unset | both or neither; must exist as regular readable files; non-loopback requires both |
+| `tls_client_ca` | `--tls-client-ca` / `PLOMID_MCP_TLS_CLIENT_CA` | unset | PEM CA bundle enabling required mTLS; requires TLS cert/key and readable regular file |
 
-`auth` is TOML-only and has no CLI/environment mapping:
+`auth` is TOML-only and has no CLI/environment mapping. It accepts bearer
+`tokens`, an optional `oidc` verifier, and `mtls_clients` fingerprint entries:
 
 ```toml
 [auth]
@@ -61,10 +68,13 @@ schemas = ["public"]
 
 Auth validation rules live in `plomid_security::AuthPolicy::from_file`:
 
-- Required policy with no tokens fails.
-- Digests must be 64 hexadecimal characters; duplicates fail.
+- Required policy with no bearer tokens, OIDC config, or mTLS clients fails.
+- Token and mTLS certificate digests must be 64 hexadecimal characters and unique.
 - Subject must be non-empty after trim.
 - Scopes and schemas must not contain empty entries.
+- OIDC requires `issuer`, exactly one of `jwks_url`/`jwks_path`, valid
+  algorithm(s), non-empty claim names, `jwks_url` HTTPS outside loopback, and
+  `jwks_refresh_secs` 1–86,400.
 - Unknown fields are rejected by serde.
 - Required defaults to `!bind.ip().is_loopback()`; explicitly setting
   `required = false` on a remote bind is possible in TOML but still leaves TLS

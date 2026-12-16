@@ -94,32 +94,39 @@ impl McpServer {
         description = "Report server readiness, configured mode, and database integration status without exposing secrets."
     )]
     async fn status(&self) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("mcp:read").map_err(invalid)?;
-        let mode = match self.config.mode {
-            OperatingMode::ReadOnly => "read-only",
-            OperatingMode::ControlledWrite => "controlled-write",
-        };
-        let database_health = self.database.health().await.ok();
-        let database_status = match (
-            self.config.database_url.is_some(),
-            database_health.as_ref().map(|health| health.connected),
-        ) {
-            (false, _) => "not-configured",
-            (true, Some(true)) => "connected",
-            (true, _) => "configured-but-not-connected",
-        };
-        let mut warnings = Vec::new();
-        if database_status != "connected" {
-            warnings.push("database health check failed; retry plomid.status for current state");
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("mcp:read").map_err(invalid)?;
+            let mode = match self.config.mode {
+                OperatingMode::ReadOnly => "read-only",
+                OperatingMode::ControlledWrite => "controlled-write",
+            };
+            let database_health = self.database.health().await.ok();
+            let database_status = match (
+                self.config.database_url.is_some(),
+                database_health.as_ref().map(|health| health.connected),
+            ) {
+                (false, _) => "not-configured",
+                (true, Some(true)) => "connected",
+                (true, _) => "configured-but-not-connected",
+            };
+            let mut warnings = Vec::new();
+            if database_status != "connected" {
+                warnings
+                    .push("database health check failed; retry plomid.status for current state");
+            }
+            structured(StatusResponse {
+                schema_version: "1",
+                ok: true,
+                mode,
+                database_configured: self.config.database_url.is_some(),
+                database_status,
+                warnings,
+            })
         }
-        structured(StatusResponse {
-            schema_version: "1",
-            ok: true,
-            mode,
-            database_configured: self.config.database_url.is_some(),
-            database_status,
-            warnings,
-        })
+        .await;
+        self.record_tool_result("plomid.status", started, &result);
+        result
     }
 
     #[tool(
@@ -127,8 +134,14 @@ impl McpServer {
         description = "Describe verified PLOMID-MCP capabilities, workload domains, resource limits, and operating mode."
     )]
     async fn capabilities(&self) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("mcp:read").map_err(invalid)?;
-        structured(self.config.capabilities())
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("mcp:read").map_err(invalid)?;
+            structured(self.config.capabilities())
+        }
+        .await;
+        self.record_tool_result("plomid.capabilities", started, &result);
+        result
     }
 
     #[tool(
@@ -139,21 +152,27 @@ impl McpServer {
         &self,
         Parameters(request): Parameters<SqlRequest>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("sql:read").map_err(invalid)?;
-        let validated = validate_read_only(request).map_err(invalid)?;
-        let allowed_schemas = current_identity()
-            .map(|identity| identity.schemas)
-            .unwrap_or_default();
-        validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
-        self.execute_query(QueryRequest {
-            sql: validated.sql,
-            parameters: validated.parameters,
-            row_limit: validated.row_limit.min(self.config.max_rows),
-            timeout: validated.timeout,
-            max_result_bytes: self.config.max_result_bytes,
-            allowed_schemas,
-        })
-        .await
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("sql:read").map_err(invalid)?;
+            let validated = validate_read_only(request).map_err(invalid)?;
+            let allowed_schemas = current_identity()
+                .map(|identity| identity.schemas)
+                .unwrap_or_default();
+            validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
+            self.execute_query(QueryRequest {
+                sql: validated.sql,
+                parameters: validated.parameters,
+                row_limit: validated.row_limit.min(self.config.max_rows),
+                timeout: validated.timeout,
+                max_result_bytes: self.config.max_result_bytes,
+                allowed_schemas,
+            })
+            .await
+        }
+        .await;
+        self.record_tool_result("plomid.sql.query", started, &result);
+        result
     }
 
     #[tool(
@@ -164,21 +183,27 @@ impl McpServer {
         &self,
         Parameters(request): Parameters<ExplainRequest>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("sql:read").map_err(invalid)?;
-        let validated = validate_explain(request).map_err(invalid)?;
-        let allowed_schemas = current_identity()
-            .map(|identity| identity.schemas)
-            .unwrap_or_default();
-        validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
-        self.execute_query(QueryRequest {
-            sql: validated.sql,
-            parameters: validated.parameters,
-            row_limit: validated.row_limit.min(self.config.max_rows),
-            timeout: validated.timeout,
-            max_result_bytes: self.config.max_result_bytes,
-            allowed_schemas,
-        })
-        .await
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("sql:read").map_err(invalid)?;
+            let validated = validate_explain(request).map_err(invalid)?;
+            let allowed_schemas = current_identity()
+                .map(|identity| identity.schemas)
+                .unwrap_or_default();
+            validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
+            self.execute_query(QueryRequest {
+                sql: validated.sql,
+                parameters: validated.parameters,
+                row_limit: validated.row_limit.min(self.config.max_rows),
+                timeout: validated.timeout,
+                max_result_bytes: self.config.max_result_bytes,
+                allowed_schemas,
+            })
+            .await
+        }
+        .await;
+        self.record_tool_result("plomid.sql.explain", started, &result);
+        result
     }
 
     #[tool(
@@ -186,8 +211,14 @@ impl McpServer {
         description = "List databases visible to the configured PLOMID identity."
     )]
     async fn list_databases(&self) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("schema:read").map_err(invalid)?;
-        structured(self.database.list_databases().await.map_err(backend)?)
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            structured(self.database.list_databases().await.map_err(backend)?)
+        }
+        .await;
+        self.record_tool_result("plomid.schema.list_databases", started, &result);
+        result
     }
 
     #[tool(
@@ -195,9 +226,15 @@ impl McpServer {
         description = "List schemas visible to the configured PLOMID identity."
     )]
     async fn list_schemas(&self) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("schema:read").map_err(invalid)?;
-        let schemas = self.database.list_schemas().await.map_err(backend)?;
-        structured(filter_schemas(schemas))
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            let schemas = self.database.list_schemas().await.map_err(backend)?;
+            structured(filter_schemas(schemas))
+        }
+        .await;
+        self.record_tool_result("plomid.schema.list_schemas", started, &result);
+        result
     }
 
     #[tool(
@@ -208,16 +245,22 @@ impl McpServer {
         &self,
         Parameters(request): Parameters<SchemaRequest>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("schema:read").map_err(invalid)?;
-        let schema = request.schema.as_deref().unwrap_or("public");
-        validate_identifier(schema, "schema")?;
-        enforce_schema_access(schema)?;
-        structured(
-            self.database
-                .list_tables(request.schema)
-                .await
-                .map_err(backend)?,
-        )
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            let schema = request.schema.as_deref().unwrap_or("public");
+            validate_identifier(schema, "schema")?;
+            enforce_schema_access(schema)?;
+            structured(
+                self.database
+                    .list_tables(request.schema)
+                    .await
+                    .map_err(backend)?,
+            )
+        }
+        .await;
+        self.record_tool_result("plomid.schema.list_tables", started, &result);
+        result
     }
 
     #[tool(
@@ -228,16 +271,22 @@ impl McpServer {
         &self,
         Parameters(request): Parameters<DescribeTableRequest>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("schema:read").map_err(invalid)?;
-        validate_identifier(&request.schema, "schema")?;
-        validate_identifier(&request.table, "table")?;
-        enforce_schema_access(&request.schema)?;
-        structured(
-            self.database
-                .describe_table(request.schema, request.table)
-                .await
-                .map_err(backend)?,
-        )
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("schema:read").map_err(invalid)?;
+            validate_identifier(&request.schema, "schema")?;
+            validate_identifier(&request.table, "table")?;
+            enforce_schema_access(&request.schema)?;
+            structured(
+                self.database
+                    .describe_table(request.schema, request.table)
+                    .await
+                    .map_err(backend)?,
+            )
+        }
+        .await;
+        self.record_tool_result("plomid.schema.describe_table", started, &result);
+        result
     }
 
     #[tool(
@@ -248,51 +297,116 @@ impl McpServer {
         &self,
         Parameters(request): Parameters<WriteRequest>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        AuthPolicy::authorize("sql:write").map_err(invalid)?;
-        if self.config.mode != OperatingMode::ControlledWrite || !self.config.write_enabled {
-            return Err(invalid(
-                "controlled writes are disabled by server configuration",
-            ));
-        }
-        let expected = self
-            .config
-            .write_approval_token_sha256
-            .as_deref()
-            .ok_or_else(|| invalid("write approval policy is not configured"))?;
-        if !AuthPolicy::verify_token_digest(&request.approval_token, expected) {
-            return Err(invalid("write approval token is invalid"));
-        }
-        let validated = validate_write(request).map_err(invalid)?;
-        let allowed_schemas = current_identity()
-            .map(|identity| identity.schemas)
-            .unwrap_or_default();
-        validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
-        if !self
-            .claim_write(
-                &validated.idempotency_key,
-                std::time::Duration::from_secs(self.config.write_approval_ttl_secs),
-            )
-            .await
-        {
-            return Err(invalid(
-                "idempotency key has already been used or is still active",
-            ));
-        }
-        let result = self
-            .database
-            .execute(ExecuteRequest {
-                sql: validated.sql,
-                parameters: validated.parameters,
-                timeout: validated.timeout,
-                allowed_schemas,
+        let started = Instant::now();
+        let result = async {
+            AuthPolicy::authorize("sql:write").map_err(invalid)?;
+            if self.config.mode != OperatingMode::ControlledWrite || !self.config.write_enabled {
+                return Err(invalid(
+                    "controlled writes are disabled by server configuration",
+                ));
+            }
+            let expected = self
+                .config
+                .write_approval_token_sha256
+                .as_deref()
+                .ok_or_else(|| invalid("write approval policy is not configured"))?;
+            if !AuthPolicy::verify_token_digest(&request.approval_token, expected) {
+                return Err(invalid("write approval token is invalid"));
+            }
+            let validated = validate_write(request).map_err(invalid)?;
+            let allowed_schemas = current_identity()
+                .map(|identity| identity.schemas)
+                .unwrap_or_default();
+            validate_schema_scope(&validated.sql, &allowed_schemas).map_err(invalid)?;
+            let claimed = self
+                .claim_write(
+                    &validated.idempotency_key,
+                    std::time::Duration::from_secs(self.config.write_approval_ttl_secs),
+                )
+                .map_err(|_| {
+                    tracing::warn!(
+                        error_class = "idempotency_store_unavailable",
+                        "write idempotency store is unavailable"
+                    );
+                    rmcp::ErrorData::internal_error(
+                        "IDEMPOTENCY_STORE_UNAVAILABLE: durable write idempotency store is unavailable",
+                        None,
+                    )
+                })?;
+            if !claimed {
+                let identity = current_identity();
+                self.audit.record(&crate::audit::AuditEvent {
+                    event: "write_denied",
+                    outcome: crate::audit::AuditOutcome::Denied,
+                    subject: identity.as_ref().map(|identity| identity.subject.as_str()),
+                    tenant: identity
+                        .as_ref()
+                        .and_then(|identity| identity.tenant.as_deref()),
+                    tool: Some("plomid.sql.execute"),
+                    reason: Some("idempotency_conflict"),
+                    duration_ms: None,
+                    affected_rows: None,
+                });
+                return Err(invalid(
+                    "idempotency key has already been used or is still active",
+                ));
+            }
+            let result = match self
+                .database
+                .execute(ExecuteRequest {
+                    sql: validated.sql,
+                    parameters: validated.parameters,
+                    timeout: validated.timeout,
+                    allowed_schemas,
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    let identity = current_identity();
+                    let reason = if error.to_string().to_ascii_lowercase().contains("uncertain")
+                    {
+                        "write_outcome_uncertain"
+                    } else {
+                        "backend_unavailable"
+                    };
+                    self.audit.record(&crate::audit::AuditEvent {
+                        event: "write_failed",
+                        outcome: crate::audit::AuditOutcome::Error,
+                        subject: identity.as_ref().map(|identity| identity.subject.as_str()),
+                        tenant: identity
+                            .as_ref()
+                            .and_then(|identity| identity.tenant.as_deref()),
+                        tool: Some("plomid.sql.execute"),
+                        reason: Some(reason),
+                        duration_ms: None,
+                        affected_rows: None,
+                    });
+                    return Err(backend(error));
+                }
+            };
+            let identity = current_identity();
+            self.audit.record(&crate::audit::AuditEvent {
+                event: "write_committed",
+                outcome: crate::audit::AuditOutcome::Success,
+                subject: identity.as_ref().map(|identity| identity.subject.as_str()),
+                tenant: identity
+                    .as_ref()
+                    .and_then(|identity| identity.tenant.as_deref()),
+                tool: Some("plomid.sql.execute"),
+                reason: None,
+                duration_ms: None,
+                affected_rows: Some(result.affected_rows),
+            });
+            structured(ExecuteResponse {
+                schema_version: "1",
+                committed: result.committed,
+                data: result,
             })
-            .await
-            .map_err(backend)?;
-        structured(ExecuteResponse {
-            schema_version: "1",
-            committed: result.committed,
-            data: result,
-        })
+        }
+        .await;
+        self.record_tool_result("plomid.sql.execute", started, &result);
+        result
     }
 }
 

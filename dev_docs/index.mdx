@@ -41,6 +41,9 @@ reference; public user/integration documentation lives in `mcp-docs/`.
 | `src/main.rs` | CLI entrypoint and STDIO/HTTP lifecycle dispatch |
 | `crates/plomid-mcp-core/src/cli.rs` | clap commands/args: `stdio`, `http`, `validate`, `capabilities`, `doctor` |
 | `crates/plomid-mcp-core/src/config.rs` | TOML/env/CLI precedence, validation, capabilities |
+| `crates/plomid-mcp-core/src/audit.rs` | secret-free structured JSONL/tracing audit events |
+| `crates/plomid-mcp-core/src/metrics.rs` | per-tool call/error/duration metrics |
+| `crates/plomid-mcp-core/src/write_idempotency.rs` | durable hashed controlled-write reservations |
 | `crates/plomid-mcp-core/src/startup.rs` | interactive ready panel + STDIO readiness log |
 | `crates/plomid-mcp-core/src/errors.rs` | public error primitives (`PublicError`) |
 | `crates/plomid-mcp-core/src/mcp/` | rmcp server, prompts, tool handlers, response contracts |
@@ -64,10 +67,13 @@ crates/plomid-mcp-core/src/database/tests/plomid.rs
 crates/plomid-mcp-core/src/database/tests/live.rs
 crates/plomid-mcp-core/src/sql/tests/policy.rs
 crates/plomid-mcp-core/src/sql/tests/lexer.rs
+crates/plomid-mcp-core/src/sql/tests/fuzz.rs
 crates/plomid-mcp-core/src/mcp/tests/tools.rs
 crates/plomid-mcp-core/src/mcp/tests/server.rs
 crates/plomid-mcp-core/src/transport/tests/http.rs
 crates/plomid-mcp-core/src/transport/tests/limited_stdio.rs
+# plus module-owned tests for audit.rs, metrics.rs, write_idempotency.rs,
+# transport/event_store.rs, and transport/mtls.rs
 crates/plomid-mcp-core/src/tests/config.rs
 crates/plomid-mcp-core/src/tests/startup.rs
 crates/plomid-security/src/tests/auth.rs

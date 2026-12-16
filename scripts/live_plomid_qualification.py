@@ -28,7 +28,12 @@ def request(url: str, request_id: int, method: str, params: dict[str, Any], toke
     with urllib.request.urlopen(http_request, timeout=timeout) as response:
         payload = response.read().decode()
         if response.headers.get_content_type() == "text/event-stream":
-            payload = next(line[6:] for line in payload.splitlines() if line.startswith("data: "))
+            events = [
+                line[5:].strip()
+                for line in payload.splitlines()
+                if line.startswith("data:")
+            ]
+            payload = next(event for event in reversed(events) if event)
         return json.loads(payload)
 
 

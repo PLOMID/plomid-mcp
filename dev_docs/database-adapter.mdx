@@ -64,6 +64,10 @@ validated read-only statement; database role privileges remain authoritative.
 `run_read_query` is generic over `tokio_postgres::GenericClient`, so the
 transaction and fallback connection execute the same code.
 
+`pool_stats()` maps `deadpool_postgres::Pool::status()` to `PoolStats`
+(`max_size`, `size`, `available`, `waiting`) for `/metrics`; backends without a
+pool return `None`.
+
 ## Parameter compatibility
 
 PLOMID versions differ in extended-protocol placeholder support. The adapter:

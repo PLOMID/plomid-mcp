@@ -42,7 +42,8 @@ also available through a separate, approval-gated mode.
 | Schema inspection | Visible databases, schemas, tables, and table metadata. |
 | SQL execution | Query, explain, and controlled DML via `plomid.sql.execute`; DML is disabled until explicitly configured and approved. |
 | Transports | STDIO for a client-managed local process; Streamable HTTP for local or networked clients. |
-| Deployment security | HTTP bearer identities/scopes, Origin/Host checks, TLS, database certificate verification, redacted errors, and bounded resources. |
+| Deployment security | HTTP bearer/OIDC/mTLS identities and scopes, Origin/Host checks, TLS, database certificate verification, secret-free audit logs, redacted errors, and bounded resources. |
+| Operations | Prometheus `/metrics` with HTTP, per-tool, and database-pool metrics; resumable SSE streams; durable controlled-write idempotency reservations. |
 
 ## Architecture
 
@@ -210,10 +211,13 @@ calling identity must additionally have the `sql:write` scope. In all
 transports, the caller supplies that raw approval token per operation, a
 16–256 byte `idempotency_key`, one permitted DML statement, and parameters
 as needed. The connected database role must have the relevant write grants.
-The key is an in-process reservation for the configured TTL, not a durable
-cross-restart deduplication store. For authenticated HTTP, add `sql:write` to
-the bearer identity's configured scopes. The HTTP bearer token and per-call
-write approval token are separate credentials; do not reuse one for the other.
+The key is persisted in a durable idempotency store (SHA-256 hashed keys,
+atomic replacement, 0600 permissions) before dispatch so reservations survive
+restarts for the configured TTL. Configure `write_idempotency_path` or rely on
+the XDG/HOME default; a corrupt or unwritable store fails closed. For
+authenticated HTTP, add `sql:write` to the bearer identity's configured scopes.
+The HTTP bearer token and per-call write approval token are separate
+credentials; do not reuse one for the other.
 Keep the raw approval token in the invoking client's secret store and configure
 the server with only its SHA-256 digest. The HTTP token's digest belongs in
 `auth.tokens[].token_sha256`; that identity needs `sql:write` in its scopes.
@@ -270,8 +274,10 @@ values override TOML. `--config` / `PLOMID_MCP_CONFIG` selects a file.
 | `bind` | `PLOMID_MCP_BIND` / `--bind` | `127.0.0.1:8080` | Non-loopback requires direct TLS. |
 | `allowed_hosts` | `PLOMID_MCP_ALLOWED_HOSTS` / `--allowed-hosts` | `localhost,127.0.0.1,::1` | HTTP Host allowlist; no empty entries. |
 | `allowed_origins` | `PLOMID_MCP_ALLOWED_ORIGINS` / `--allowed-origins` | `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*` | Browser Origin allowlist; no empty entries. |
-| `auth.required` | TOML only | False loopback; true remote | Remote default requires token identities; explicitly setting false disables that protection. |
+| `auth.required` | TOML only | False loopback; true remote | Remote default requires at least one token, OIDC, or mTLS credential; setting false disables that protection. |
 | `auth.tokens[]` | TOML only | None | `token_sha256` (64 hex), required non-empty `subject`, optional `tenant`, `scopes` (default `[]`), `schemas` (default `[]`). Empty entries and unknown keys rejected. Never store raw token. |
+| `auth.oidc` | TOML only | None | JWT verification with `issuer`, optional `audience`, exactly one of `jwks_url` (HTTPS outside loopback) or `jwks_path`, `algorithms` (default `RS256`), `required_scopes`, claim names (`scope_claim`, `schemas_claim`, `tenant_claim`), and `jwks_refresh_secs` (1–86,400, default 300). Keys refresh at startup and on the configured interval. |
+| `auth.mtls_clients[]` | TOML only | None | SHA-256 client-certificate fingerprint (`cert_sha256`, 64 hex), `subject`, optional `tenant`, `scopes`, `schemas`. Requires `tls_client_ca`; every connection must present a CA-signed client certificate. |
 | `max_request_body_bytes` | `PLOMID_MCP_MAX_BODY_BYTES` / `--max-request-body-bytes` | 4 MiB | Valid 1 byte–64 MiB. |
 | `max_rows` | `PLOMID_MCP_MAX_ROWS` / `--max-rows` | 1,000 | Valid 1–100,000; SQL tool maximum 10,000. |
 | `max_result_bytes` | `PLOMID_MCP_MAX_RESULT_BYTES` / `--max-result-bytes` | 8 MiB | Valid 1 byte–256 MiB. |
@@ -281,10 +287,16 @@ values override TOML. `--config` / `PLOMID_MCP_CONFIG` selects a file.
 | `rate_limit_per_minute` | `PLOMID_MCP_RATE_LIMIT_PER_MINUTE` / `--rate-limit-per-minute` | 600 | Valid 1–1,000,000 requests per principal/minute. |
 | `http_header_read_timeout_secs` | `PLOMID_MCP_HTTP_HEADER_READ_TIMEOUT_SECS` / `--http-header-read-timeout-secs` | 10 | Valid 1–300; drops HTTP/1 clients that stall before sending headers. |
 | `max_sessions` | `PLOMID_MCP_MAX_SESSIONS` / `--max-sessions` | 1,024 | Valid 1–100,000 concurrent Streamable HTTP sessions; overflow returns `503` with `Retry-After`. |
+| `sse_enabled` | `PLOMID_MCP_SSE_ENABLED` / `--sse-enabled` | `true` | Enables SSE streaming and `Last-Event-ID` resumption; when false HTTP responses are JSON only. |
+| `sse_event_store_capacity` | `PLOMID_MCP_SSE_EVENT_STORE_CAPACITY` / `--sse-event-store-capacity` | 4,096 | Valid 1–100,000 retained replay events. |
+| `sse_event_ttl_secs` | `PLOMID_MCP_SSE_EVENT_TTL_SECS` / `--sse-event-ttl-secs` | 300 | Valid 1–86,400 seconds event retention. |
+| `audit_log_path` | `PLOMID_MCP_AUDIT_LOG_PATH` / `--audit-log-path` | Unset | Optional JSONL file for secret-free structured audit events; must not be a directory. |
+| `write_idempotency_path` | `PLOMID_MCP_WRITE_IDEMPOTENCY_PATH` / `--write-idempotency-path` | XDG/HOME state path | Durable JSON reservation store; must not be a directory. Corrupt or unwritable stores fail closed. |
 | `write_enabled` | `PLOMID_MCP_WRITE_ENABLED` / `--write-enabled` | `false` | Requires controlled-write mode and approval digest. |
 | `write_approval_token_sha256` | `PLOMID_MCP_WRITE_APPROVAL_TOKEN_SHA256` / `--write-approval-token-sha256` | Unset | SHA-256 digest; never raw token. |
 | `write_approval_ttl_secs` | `PLOMID_MCP_WRITE_APPROVAL_TTL_SECS` / `--write-approval-ttl-secs` | 300 | Idempotency-key reservation lifetime; valid 1–2,592,000 seconds. |
 | `tls_cert`, `tls_key` | `PLOMID_MCP_TLS_CERT`, `PLOMID_MCP_TLS_KEY` / `--tls-cert`, `--tls-key` | Unset | Configure together for HTTPS; files must exist as regular readable files. |
+| `tls_client_ca` | `PLOMID_MCP_TLS_CLIENT_CA` / `--tls-client-ca` | Unset | PEM CA bundle for mTLS; requires `tls_cert` and `tls_key` and a readable CA file. |
 | `log_level` | `RUST_LOG` / `--log-level` | `info` | Diagnostics go to stderr: colorized human-readable output in a terminal, JSON when redirected. Set `NO_COLOR` to disable terminal color. |
 
 SQL tool limits also include 256 KiB SQL, 64 parameters up to 64 KiB each,
@@ -316,8 +328,9 @@ approval, identity authorization, and database privileges.
 | Schema policy | Authenticated schema allowlists restrict qualified relations/functions and apply scoped `search_path`; database grants remain decisive. |
 | Parameters | Bounded values use protocol binding where supported; lexical-aware compatibility substitution (rejecting `$0`/missing/unused/NUL) is reported in warnings. |
 | Limits | SQL/parameter size, NUL/size checks, execution time, rows, result bytes, pool, query/HTTP concurrency, rate, body, and STDIO frame sizes are bounded. |
-| HTTP identity | Bearer tokens are stored as SHA-256 digests, compared in constant time, excluded from debug output; scopes authorize tool classes and schema lists limit visibility. Security headers are added to responses. |
-| TLS | Database chain and hostname are verified. Remote HTTP requires a server certificate/key pair; TLS files are validated at startup. No insecure verification fallback exists. |
+| HTTP identity | Bearer tokens are stored as SHA-256 digests, compared in constant time, excluded from debug output; OIDC JWT validation supports issuer/audience/algorithm/scope/schema/tenant claims with periodic JWKS refresh; mTLS verifies client certificates against a configured CA and maps certificate fingerprints to identities. Scopes authorize tool classes and schema lists limit visibility. Security headers are added to responses. |
+| TLS | Database chain and hostname are verified. Remote HTTP requires a server certificate/key pair; TLS files are validated at startup. Optional `tls_client_ca` requires trusted client certificates for mTLS. No insecure verification fallback exists. |
+| Audit | Secret-free JSONL events (`tool_call`, authentication failures, write denied/failed/committed) are emitted to the `plomid_audit` tracing target and optionally appended to `audit_log_path`. SQL text, parameters, tokens, rows, and raw errors are never recorded. |
 | Redaction | Credentials, raw backend errors, SQL parameters, rows, and client-controlled peer identity are not exposed in MCP results or ordinary logs. Backend errors map to `BACKEND_UNAVAILABLE`; uncertain writes map to `WRITE_OUTCOME_UNCERTAIN`. |
 | Controlled writes | Off by default: requires controlled-write mode, `write_enabled`, approval digest/token (constant-time), 16–256 byte idempotency key, single DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), authenticated HTTP `sql:write` scope, schema policy, and database write grants. `COPY`/`TRUNCATE` rejected. Failed/timeout writes discard connections and require state verification before retry. |
 
@@ -398,8 +411,9 @@ set `PLOMID_MCP_CONFIG`, configure auth and Host/Origin policy, and launch
 runtime, never into the image.
 
 `/healthz` is process liveness; `/readyz` checks database connectivity and
-returns 503 when unavailable; `/metrics` exposes Prometheus counters, a request
-duration histogram, and the live session gauge. Bearer auth
+returns 503 when unavailable; `/metrics` exposes Prometheus HTTP counters, a
+request duration histogram, the live session gauge, per-tool call/error/duration
+metrics, and database pool utilization gauges. Bearer auth
 protects `/mcp`, not health or metrics: restrict those endpoints at the network
 boundary. `docker stop` requests graceful shutdown.
 
@@ -456,8 +470,11 @@ additionally needs `PLOMID_TEST_TLS_DATABASE_URL` and verified `SSL_CERT_FILE`.
 The [`scripts/live_plomid_qualification.py`](scripts/live_plomid_qualification.py)
 harness accepts an authorized MCP HTTP endpoint via `--url` or
 `PLOMID_MCP_QUALIFICATION_URL`; it checks query/error behavior, concurrency,
-timeout and cancellation recovery. These do not run in default workspace tests
-or automatically in every CI job. `scripts/validate_docs.py` validates both
+timeout and cancellation recovery. These do not run in default workspace tests.
+CI builds and smoke-tests the container image, runs workspace tests and
+validation, and the scheduled `live-qualification` workflow runs the read-only
+endpoint qualification when repository secrets are configured plus an expanded
+lexer/policy property-fuzz workload. `scripts/validate_docs.py` validates both
 `mcp-docs/` and `dev_docs/` navigation, required pages, frontmatter, orphans,
 and internal links.
 

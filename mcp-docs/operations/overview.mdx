@@ -44,17 +44,38 @@ high-cardinality or sensitive labels:
 | `plomid_http_session_rejected_total` | New-session requests rejected by the session cap |
 | `plomid_http_sessions` | Live Streamable HTTP sessions held in memory |
 | `plomid_http_request_duration_ms` | Request duration histogram (`_bucket`, `_sum`, `_count`) for latency percentiles |
+| `plomid_tool_calls_total{tool}` | Per-tool MCP invocation counter |
+| `plomid_tool_errors_total{tool}` | Per-tool error counter |
+| `plomid_tool_duration_ms_sum{tool}`, `plomid_tool_duration_ms_count{tool}` | Per-tool duration total and sample count |
+| `plomid_database_pool_max_size` | Configured database pool maximum |
+| `plomid_database_pool_size` | Current database pool size |
+| `plomid_database_pool_available` | Available pooled database connections |
+| `plomid_database_pool_waiting` | Requests waiting for a pooled connection |
 
 `/healthz`, `/readyz`, and `/metrics` are not protected by bearer auth; restrict
 them at the network or reverse-proxy boundary when needed. Every HTTP response
 includes `x-content-type-options: nosniff`, `x-frame-options: DENY`, and
 `referrer-policy: no-referrer`.
 
+## Audit log
+
+When `audit_log_path` is configured, secret-free structured events are appended
+as JSON lines (schema version `1`) with 0600 permissions. Events are also
+emitted to the `plomid_audit` tracing target. Records cover tool calls,
+authentication failures, and controlled-write denials/failures/commits with
+subject, tenant, tool, outcome, safe reason class, duration, and affected rows
+only. SQL text, parameters, tokens, rows, and raw backend errors are never
+accepted by the audit API.
+
 ## Resource controls
 
 - HTTP body size (default 4 MiB), HTTP active concurrency (default 64),
   per-subject rate limit (default 600/minute), live session cap (default 1,024),
   HTTP/1 header-read timeout (default 10 seconds), authentication scopes.
+- SSE streaming can be disabled with `sse_enabled = false`; resumable event
+  replay is bounded by `sse_event_store_capacity` and `sse_event_ttl_secs`.
+- Durable controlled-write idempotency reservations are stored at
+  `write_idempotency_path` and bounded by `write_approval_ttl_secs`.
 - Rate/concurrency/session rejection responses carry `Retry-After` (60, 1, and
   5 seconds respectively) so clients can back off deterministically.
 - Database pool size (default 16) and query concurrency (default 16).
